@@ -1,0 +1,741 @@
+package store
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"gateway/contracts"
+)
+
+// Postgres is the production Store implementation.
+type Postgres struct {
+	pool *pgxpool.Pool
+}
+
+func NewPostgres(ctx context.Context, dsn string) (*Postgres, error) {
+	pool, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		return nil, err
+	}
+	if err := pool.Ping(ctx); err != nil {
+		pool.Close()
+		return nil, err
+	}
+	return &Postgres{pool: pool}, nil
+}
+
+func (p *Postgres) Close() { p.pool.Close() }
+
+type scanner interface {
+	Scan(dest ...any) error
+}
+
+func textOrNil(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
+}
+
+func timeOrNil(t *time.Time) any {
+	if t == nil {
+		return nil
+	}
+	return *t
+}
+
+func scanSession(row scanner) (contracts.Session, error) {
+	var s contracts.Session
+	var status string
+	var title, workspaceRef pgtype.Text
+	if err := row.Scan(
+		&s.ID, &s.TenantID, &s.AgentID, &s.OwnerID, &status,
+		&title, &workspaceRef, &s.CreatedAt, &s.UpdatedAt,
+	); err != nil {
+		return s, err
+	}
+	s.Status = contracts.SessionStatus(status)
+	if title.Valid {
+		s.Title = title.String
+	}
+	if workspaceRef.Valid {
+		s.WorkspaceRef = workspaceRef.String
+	}
+	return s, nil
+}
+
+func scanTurn(row scanner) (contracts.Turn, error) {
+	var t contracts.Turn
+	var status string
+	var clientMsg pgtype.Text
+	var finished pgtype.Timestamptz
+	if err := row.Scan(
+		&t.ID, &t.TenantID, &t.SessionID, &t.ActorID, &status,
+		&clientMsg, &t.CreatedAt, &finished,
+	); err != nil {
+		return t, err
+	}
+	t.Status = contracts.TurnStatus(status)
+	if clientMsg.Valid {
+		t.ClientMsgID = clientMsg.String
+	}
+	if finished.Valid {
+		v := finished.Time
+		t.FinishedAt = &v
+	}
+	return t, nil
+}
+
+func scanMessage(row scanner) (contracts.Message, error) {
+	var m contracts.Message
+	var turnID pgtype.Text
+	var role string
+	var parts []byte
+	if err := row.Scan(&m.ID, &m.TenantID, &m.SessionID, &turnID, &role, &parts, &m.CreatedAt); err != nil {
+		return m, err
+	}
+	m.Role = contracts.Role(role)
+	if turnID.Valid {
+		m.TurnID = turnID.String
+	}
+	if len(parts) > 0 {
+		if err := json.Unmarshal(parts, &m.Parts); err != nil {
+			return m, err
+		}
+	}
+	return m, nil
+}
+
+func scanEvent(row scanner) (contracts.Event, error) {
+	var e contracts.Event
+	var turnID pgtype.Text
+	var data []byte
+	if err := row.Scan(&e.Seq, &e.TenantID, &e.SessionID, &turnID, &e.Kind, &data, &e.At); err != nil {
+		return e, err
+	}
+	if turnID.Valid {
+		e.TurnID = turnID.String
+	}
+	if len(data) > 0 {
+		e.Data = append(e.Data[:0], data...)
+	}
+	return e, nil
+}
+
+func (p *Postgres) CreateSession(ctx context.Context, s contracts.Session) error {
+	if s.CreatedAt.IsZero() {
+		s.CreatedAt = time.Now().UTC()
+	}
+	if s.UpdatedAt.IsZero() {
+		s.UpdatedAt = s.CreatedAt
+	}
+	_, err := p.pool.Exec(ctx, `
+		INSERT INTO sessions (id, tenant_id, agent_id, owner_id, status, title, workspace_ref, created_at, updated_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+		s.ID, s.TenantID, s.AgentID, s.OwnerID, string(s.Status),
+		textOrNil(s.Title), textOrNil(s.WorkspaceRef), s.CreatedAt, s.UpdatedAt,
+	)
+	return err
+}
+
+func (p *Postgres) GetSession(ctx context.Context, tenantID, sessionID string) (contracts.Session, error) {
+	s, err := scanSession(p.pool.QueryRow(ctx, `
+		SELECT id, tenant_id, agent_id, owner_id, status, title, workspace_ref, created_at, updated_at
+		FROM sessions WHERE tenant_id=$1 AND id=$2`, tenantID, sessionID))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return s, ErrNotFound
+	}
+	return s, err
+}
+
+func (p *Postgres) UpdateSessionStatus(ctx context.Context, tenantID, sessionID string, status contracts.SessionStatus) error {
+	tag, err := p.pool.Exec(ctx, `
+		UPDATE sessions SET status=$3, updated_at=now()
+		WHERE tenant_id=$1 AND id=$2`, tenantID, sessionID, string(status))
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (p *Postgres) CreateTurn(ctx context.Context, t contracts.Turn) error {
+	if t.CreatedAt.IsZero() {
+		t.CreatedAt = time.Now().UTC()
+	}
+	_, err := p.pool.Exec(ctx, `
+		INSERT INTO turns (id, tenant_id, session_id, actor_id, status, client_msg_id, created_at, finished_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+		t.ID, t.TenantID, t.SessionID, t.ActorID, string(t.Status),
+		textOrNil(t.ClientMsgID), t.CreatedAt, timeOrNil(t.FinishedAt),
+	)
+	return err
+}
+
+func (p *Postgres) GetTurn(ctx context.Context, tenantID, turnID string) (contracts.Turn, error) {
+	t, err := scanTurn(p.pool.QueryRow(ctx, `
+		SELECT id, tenant_id, session_id, actor_id, status, client_msg_id, created_at, finished_at
+		FROM turns WHERE tenant_id=$1 AND id=$2`, tenantID, turnID))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return t, ErrNotFound
+	}
+	return t, err
+}
+
+func (p *Postgres) UpdateTurnStatus(ctx context.Context, tenantID, turnID string, status contracts.TurnStatus, finishedAt *time.Time) error {
+	tag, err := p.pool.Exec(ctx, `
+		UPDATE turns SET status=$3, finished_at=$4
+		WHERE tenant_id=$1 AND id=$2`, tenantID, turnID, string(status), timeOrNil(finishedAt))
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (p *Postgres) AppendMessage(ctx context.Context, m contracts.Message) error {
+	if m.CreatedAt.IsZero() {
+		m.CreatedAt = time.Now().UTC()
+	}
+	parts, err := json.Marshal(m.Parts)
+	if err != nil {
+		return err
+	}
+	_, err = p.pool.Exec(ctx, `
+		INSERT INTO messages (id, tenant_id, session_id, turn_id, role, parts_json, created_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7)
+		ON CONFLICT (id) DO NOTHING`,
+		m.ID, m.TenantID, m.SessionID, textOrNil(m.TurnID), string(m.Role), parts, m.CreatedAt,
+	)
+	return err
+}
+
+func (p *Postgres) ListMessages(ctx context.Context, tenantID, sessionID string, limit int) ([]contracts.Message, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	rows, err := p.pool.Query(ctx, `
+		SELECT id, tenant_id, session_id, turn_id, role, parts_json, created_at
+		FROM messages WHERE tenant_id=$1 AND session_id=$2
+		ORDER BY created_at ASC LIMIT $3`, tenantID, sessionID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []contracts.Message
+	for rows.Next() {
+		m, err := scanMessage(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+func (p *Postgres) AppendEvent(ctx context.Context, e contracts.Event) error {
+	if e.At.IsZero() {
+		e.At = time.Now().UTC()
+	}
+	_, err := p.pool.Exec(ctx, `
+		INSERT INTO events (id, tenant_id, session_id, turn_id, seq, kind, data_json, created_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+		ON CONFLICT (session_id, seq) DO NOTHING`,
+		NewID(), e.TenantID, e.SessionID, textOrNil(e.TurnID), e.Seq, e.Kind, nullJSON(e.Data), e.At,
+	)
+	return err
+}
+
+func nullJSON(raw json.RawMessage) any {
+	if len(raw) == 0 {
+		return nil
+	}
+	return []byte(raw)
+}
+
+func (p *Postgres) ListEvents(ctx context.Context, tenantID, sessionID string, afterSeq int64, limit int) ([]contracts.Event, error) {
+	if limit <= 0 {
+		limit = 1000
+	}
+	rows, err := p.pool.Query(ctx, `
+		SELECT seq, tenant_id, session_id, turn_id, kind, COALESCE(data_json, 'null'::jsonb), created_at
+		FROM events WHERE tenant_id=$1 AND session_id=$2 AND seq > $3
+		ORDER BY seq ASC LIMIT $4`, tenantID, sessionID, afterSeq, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []contracts.Event
+	for rows.Next() {
+		e, err := scanEvent(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+func (p *Postgres) CreateSnapshot(ctx context.Context, s Snapshot) error {
+	if s.ID == "" {
+		s.ID = NewID()
+	}
+	if s.CreatedAt.IsZero() {
+		s.CreatedAt = time.Now().UTC()
+	}
+	_, err := p.pool.Exec(ctx, `
+		INSERT INTO snapshots (id, tenant_id, session_id, kind, harness_type, version, s3_uri, lease_id, fencing_token, created_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+		s.ID, s.TenantID, s.SessionID, s.Kind, textOrNil(s.HarnessType),
+		s.Version, s.S3URI, textOrNil(s.LeaseID), s.FencingToken, s.CreatedAt,
+	)
+	return err
+}
+
+func (p *Postgres) GetSnapshot(ctx context.Context, tenantID, snapshotID string) (Snapshot, error) {
+	var s Snapshot
+	var harnessType, leaseID pgtype.Text
+	err := p.pool.QueryRow(ctx, `
+		SELECT id, tenant_id, session_id, kind, harness_type, version, s3_uri, lease_id, fencing_token, created_at
+		FROM snapshots WHERE tenant_id=$1 AND id=$2`, tenantID, snapshotID,
+	).Scan(&s.ID, &s.TenantID, &s.SessionID, &s.Kind, &harnessType, &s.Version,
+		&s.S3URI, &leaseID, &s.FencingToken, &s.CreatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return s, ErrNotFound
+	}
+	if err != nil {
+		return s, err
+	}
+	if harnessType.Valid {
+		s.HarnessType = harnessType.String
+	}
+	if leaseID.Valid {
+		s.LeaseID = leaseID.String
+	}
+	return s, nil
+}
+
+func insertSnapshotTx(ctx context.Context, tx pgx.Tx, s *Snapshot) (string, int64, error) {
+	if s.ID == "" {
+		s.ID = NewID()
+	}
+	if s.CreatedAt.IsZero() {
+		s.CreatedAt = time.Now().UTC()
+	}
+	tag, err := tx.Exec(ctx, `
+		INSERT INTO snapshots (id, tenant_id, session_id, kind, harness_type, version, s3_uri, lease_id, fencing_token, created_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+		ON CONFLICT (session_id, kind, version) DO NOTHING`,
+		s.ID, s.TenantID, s.SessionID, s.Kind, textOrNil(s.HarnessType),
+		s.Version, s.S3URI, textOrNil(s.LeaseID), s.FencingToken, s.CreatedAt,
+	)
+	if err != nil {
+		return "", 0, err
+	}
+	if tag.RowsAffected() == 1 {
+		return s.ID, s.Version, nil
+	}
+	// Idempotent retry: the immutable row must describe the same object.
+	var id, uri string
+	if err := tx.QueryRow(ctx, `
+		SELECT id, s3_uri FROM snapshots
+		WHERE session_id=$1 AND kind=$2 AND version=$3`,
+		s.SessionID, s.Kind, s.Version).Scan(&id, &uri); err != nil {
+		return "", 0, err
+	}
+	if uri != s.S3URI {
+		return "", 0, ErrConflict
+	}
+	return id, s.Version, nil
+}
+
+func (p *Postgres) CommitTurn(ctx context.Context, c TurnCommit) error {
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	for _, m := range c.Messages {
+		parts, err := json.Marshal(m.Parts)
+		if err != nil {
+			return err
+		}
+		if m.CreatedAt.IsZero() {
+			m.CreatedAt = time.Now().UTC()
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO messages (id, tenant_id, session_id, turn_id, role, parts_json, created_at)
+			VALUES ($1,$2,$3,$4,$5,$6,$7)
+			ON CONFLICT (id) DO NOTHING`,
+			m.ID, m.TenantID, m.SessionID, textOrNil(m.TurnID), string(m.Role), parts, m.CreatedAt,
+		); err != nil {
+			return err
+		}
+	}
+
+	for _, e := range c.Events {
+		if e.At.IsZero() {
+			e.At = time.Now().UTC()
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO events (id, tenant_id, session_id, turn_id, seq, kind, data_json, created_at)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+			ON CONFLICT (session_id, seq) DO NOTHING`,
+			NewID(), e.TenantID, e.SessionID, textOrNil(e.TurnID), e.Seq, e.Kind, nullJSON(e.Data), e.At,
+		); err != nil {
+			return err
+		}
+	}
+
+	var curWSID, curCPID, curHead pgtype.Text
+	var curWSVer, curCPVer int64
+	err = tx.QueryRow(ctx, `
+		SELECT workspace_snapshot_id, checkpoint_snapshot_id, head_message_id,
+		       workspace_version, checkpoint_version
+		FROM session_versions WHERE session_id=$1 FOR UPDATE`, c.SessionID,
+	).Scan(&curWSID, &curCPID, &curHead, &curWSVer, &curCPVer)
+	exists := true
+	if errors.Is(err, pgx.ErrNoRows) {
+		exists = false
+		curWSVer, curCPVer = 0, 0
+	} else if err != nil {
+		return err
+	}
+
+	if c.ExpectedWorkspaceVersion != curWSVer || c.ExpectedCheckpointVersion != curCPVer {
+		return ErrConflict
+	}
+
+	wsID, wsVer := curWSID.String, curWSVer
+	if c.WorkspaceSnapshot != nil {
+		if c.WorkspaceSnapshot.Version <= 0 {
+			c.WorkspaceSnapshot.Version = curWSVer + 1
+		}
+		if c.WorkspaceSnapshot.Version <= curWSVer {
+			return ErrConflict
+		}
+		id, ver, err := insertSnapshotTx(ctx, tx, c.WorkspaceSnapshot)
+		if err != nil {
+			return err
+		}
+		wsID, wsVer = id, ver
+	}
+
+	cpID, cpVer := curCPID.String, curCPVer
+	if c.CheckpointSnapshot != nil {
+		if c.CheckpointSnapshot.Version <= 0 {
+			c.CheckpointSnapshot.Version = curCPVer + 1
+		}
+		if c.CheckpointSnapshot.Version <= curCPVer {
+			return ErrConflict
+		}
+		id, ver, err := insertSnapshotTx(ctx, tx, c.CheckpointSnapshot)
+		if err != nil {
+			return err
+		}
+		cpID, cpVer = id, ver
+	}
+
+	head := c.HeadMessageID
+	if head == "" && len(c.Messages) > 0 {
+		head = c.Messages[len(c.Messages)-1].ID
+	}
+	if head == "" && curHead.Valid {
+		head = curHead.String
+	}
+
+	if exists {
+		if _, err := tx.Exec(ctx, `
+			UPDATE session_versions
+			SET workspace_snapshot_id=$2, checkpoint_snapshot_id=$3, head_message_id=$4,
+			    workspace_version=$5, checkpoint_version=$6, updated_at=now()
+			WHERE session_id=$1`,
+			c.SessionID, textOrNil(wsID), textOrNil(cpID), textOrNil(head), wsVer, cpVer,
+		); err != nil {
+			return err
+		}
+	} else {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO session_versions
+				(session_id, tenant_id, workspace_snapshot_id, checkpoint_snapshot_id, head_message_id,
+				 workspace_version, checkpoint_version)
+			VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+			c.SessionID, c.TenantID, textOrNil(wsID), textOrNil(cpID), textOrNil(head), wsVer, cpVer,
+		); err != nil {
+			return err
+		}
+	}
+
+	status := c.Status
+	if status == "" {
+		status = contracts.TurnDone
+	}
+	finished := c.FinishedAt
+	if finished == nil {
+		now := time.Now().UTC()
+		finished = &now
+	}
+	tag, err := tx.Exec(ctx, `
+		UPDATE turns SET status=$3, finished_at=$4
+		WHERE tenant_id=$1 AND id=$2`, c.TenantID, c.TurnID, string(status), *finished)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+
+	if _, err := tx.Exec(ctx, `
+		UPDATE sessions SET updated_at=now() WHERE tenant_id=$1 AND id=$2`,
+		c.TenantID, c.SessionID); err != nil {
+		return err
+	}
+
+	return tx.Commit(ctx)
+}
+
+func (p *Postgres) GetSessionVersion(ctx context.Context, tenantID, sessionID string) (SessionVersion, error) {
+	var v SessionVersion
+	var wsID, cpID, head pgtype.Text
+	err := p.pool.QueryRow(ctx, `
+		SELECT session_id, tenant_id, workspace_snapshot_id, checkpoint_snapshot_id,
+		       head_message_id, workspace_version, checkpoint_version, updated_at
+		FROM session_versions WHERE tenant_id=$1 AND session_id=$2`,
+		tenantID, sessionID,
+	).Scan(&v.SessionID, &v.TenantID, &wsID, &cpID, &head, &v.WorkspaceVersion, &v.CheckpointVersion, &v.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return v, ErrNotFound
+	}
+	if err != nil {
+		return v, err
+	}
+	if wsID.Valid {
+		v.WorkspaceSnapshotID = wsID.String
+	}
+	if cpID.Valid {
+		v.CheckpointSnapshotID = cpID.String
+	}
+	if head.Valid {
+		v.HeadMessageID = head.String
+	}
+	return v, nil
+}
+
+func (p *Postgres) UpsertLease(ctx context.Context, l Lease) error {
+	if l.UpdatedAt.IsZero() {
+		l.UpdatedAt = time.Now().UTC()
+	}
+	_, err := p.pool.Exec(ctx, `
+		INSERT INTO session_leases
+			(session_id, tenant_id, claim_name, pod_fqdn, lease_id, fencing_token, expires_at, updated_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+		ON CONFLICT (session_id) DO UPDATE SET
+			tenant_id=EXCLUDED.tenant_id,
+			claim_name=EXCLUDED.claim_name,
+			pod_fqdn=EXCLUDED.pod_fqdn,
+			lease_id=EXCLUDED.lease_id,
+			fencing_token=GREATEST(session_leases.fencing_token, EXCLUDED.fencing_token),
+			expires_at=EXCLUDED.expires_at,
+			updated_at=now()`,
+		l.SessionID, l.TenantID, l.ClaimName, l.PodFQDN, l.LeaseID,
+		l.FencingToken, l.ExpiresAt, l.UpdatedAt,
+	)
+	return err
+}
+
+func (p *Postgres) GetLease(ctx context.Context, sessionID string) (Lease, error) {
+	var l Lease
+	err := p.pool.QueryRow(ctx, `
+		SELECT session_id, tenant_id, claim_name, pod_fqdn, lease_id, fencing_token, expires_at, updated_at
+		FROM session_leases WHERE session_id=$1`, sessionID,
+	).Scan(&l.SessionID, &l.TenantID, &l.ClaimName, &l.PodFQDN, &l.LeaseID, &l.FencingToken, &l.ExpiresAt, &l.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return l, ErrNotFound
+	}
+	return l, err
+}
+
+func (p *Postgres) DeleteLease(ctx context.Context, sessionID string) error {
+	_, err := p.pool.Exec(ctx, `DELETE FROM session_leases WHERE session_id=$1`, sessionID)
+	return err
+}
+
+func (p *Postgres) ListExpiredLeases(ctx context.Context, now time.Time) ([]Lease, error) {
+	rows, err := p.pool.Query(ctx, `
+		SELECT session_id, tenant_id, claim_name, pod_fqdn, lease_id, fencing_token, expires_at, updated_at
+		FROM session_leases WHERE expires_at < $1 ORDER BY expires_at ASC LIMIT 100`, now)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []Lease
+	for rows.Next() {
+		var l Lease
+		if err := rows.Scan(&l.SessionID, &l.TenantID, &l.ClaimName, &l.PodFQDN, &l.LeaseID, &l.FencingToken, &l.ExpiresAt, &l.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, l)
+	}
+	return out, rows.Err()
+}
+
+func lockSessionTx(ctx context.Context, tx pgx.Tx, tenantID, sessionID string) error {
+	var id string
+	err := tx.QueryRow(ctx, `
+		SELECT id FROM sessions WHERE tenant_id=$1 AND id=$2 FOR UPDATE`,
+		tenantID, sessionID).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
+	}
+	return err
+}
+
+func nextEventSeqTx(ctx context.Context, tx pgx.Tx, tenantID, sessionID string) (int64, error) {
+	var seq int64
+	err := tx.QueryRow(ctx, `
+		SELECT COALESCE(MAX(seq),0)+1 FROM events
+		WHERE tenant_id=$1 AND session_id=$2`, tenantID, sessionID).Scan(&seq)
+	return seq, err
+}
+
+func isUniqueViolation(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "23505"
+}
+
+func (p *Postgres) SubmitTurn(ctx context.Context, t contracts.Turn, msg contracts.Message, ev contracts.Event) (contracts.Event, error) {
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return ev, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if err := lockSessionTx(ctx, tx, t.TenantID, t.SessionID); err != nil {
+		return ev, err
+	}
+	seq, err := nextEventSeqTx(ctx, tx, t.TenantID, t.SessionID)
+	if err != nil {
+		return ev, err
+	}
+	ev.Seq = seq
+
+	now := time.Now().UTC()
+	if t.CreatedAt.IsZero() {
+		t.CreatedAt = now
+	}
+	if msg.CreatedAt.IsZero() {
+		msg.CreatedAt = now
+	}
+	if ev.At.IsZero() {
+		ev.At = now
+	}
+	msg.TenantID, msg.SessionID, msg.TurnID = t.TenantID, t.SessionID, t.ID
+	ev.TenantID, ev.SessionID, ev.TurnID = t.TenantID, t.SessionID, t.ID
+
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO turns (id, tenant_id, session_id, actor_id, status, client_msg_id, created_at, finished_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+		t.ID, t.TenantID, t.SessionID, t.ActorID, string(t.Status),
+		textOrNil(t.ClientMsgID), t.CreatedAt, timeOrNil(t.FinishedAt),
+	); err != nil {
+		if isUniqueViolation(err) {
+			return ev, ErrConflict
+		}
+		return ev, err
+	}
+
+	parts, err := json.Marshal(msg.Parts)
+	if err != nil {
+		return ev, err
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO messages (id, tenant_id, session_id, turn_id, role, parts_json, created_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+		msg.ID, msg.TenantID, msg.SessionID, textOrNil(msg.TurnID), string(msg.Role), parts, msg.CreatedAt,
+	); err != nil {
+		return ev, err
+	}
+
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO events (id, tenant_id, session_id, turn_id, seq, kind, data_json, created_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+		NewID(), ev.TenantID, ev.SessionID, textOrNil(ev.TurnID), ev.Seq, ev.Kind, nullJSON(ev.Data), ev.At,
+	); err != nil {
+		return ev, err
+	}
+
+	if _, err := tx.Exec(ctx, `
+		UPDATE sessions SET updated_at=now() WHERE tenant_id=$1 AND id=$2`,
+		t.TenantID, t.SessionID); err != nil {
+		return ev, err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return ev, err
+	}
+	return ev, nil
+}
+
+func (p *Postgres) AppendSessionEvent(ctx context.Context, ev contracts.Event) (contracts.Event, error) {
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return ev, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if err := lockSessionTx(ctx, tx, ev.TenantID, ev.SessionID); err != nil {
+		return ev, err
+	}
+	seq, err := nextEventSeqTx(ctx, tx, ev.TenantID, ev.SessionID)
+	if err != nil {
+		return ev, err
+	}
+	ev.Seq = seq
+	if ev.At.IsZero() {
+		ev.At = time.Now().UTC()
+	}
+
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO events (id, tenant_id, session_id, turn_id, seq, kind, data_json, created_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+		NewID(), ev.TenantID, ev.SessionID, textOrNil(ev.TurnID), ev.Seq, ev.Kind, nullJSON(ev.Data), ev.At,
+	); err != nil {
+		return ev, err
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE sessions SET updated_at=now() WHERE tenant_id=$1 AND id=$2`,
+		ev.TenantID, ev.SessionID); err != nil {
+		return ev, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return ev, err
+	}
+	return ev, nil
+}
+
+func (p *Postgres) ActiveTurn(ctx context.Context, tenantID, sessionID string) (contracts.Turn, error) {
+	t, err := scanTurn(p.pool.QueryRow(ctx, `
+		SELECT id, tenant_id, session_id, actor_id, status, client_msg_id, created_at, finished_at
+		FROM turns
+		WHERE tenant_id=$1 AND session_id=$2 AND status IN ('queued','running')
+		ORDER BY created_at DESC LIMIT 1`, tenantID, sessionID))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return t, ErrNotFound
+	}
+	return t, err
+}

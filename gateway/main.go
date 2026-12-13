@@ -1,0 +1,358 @@
+// Command gateway is a business-side HTTP service that drives Claude Code
+// sandboxes from the Agent Sandbox warm pool.
+//
+// Division of responsibility:
+//   - this process owns business state, auth, queues, retries and persistence;
+//   - the sandbox owns everything AI: prompt handling, tools, LLM credentials.
+//
+// The contract with the sandbox is deliberately thin: claim -> POST
+// /execute_stream -> read NDJSON -> release. Any AI-side change ships as a new
+// sandbox image, so this binary does not need to be redeployed for it.
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	sessionapi "gateway/api"
+	"gateway/auth"
+	sessionbroker "gateway/broker"
+	"gateway/llmproxy"
+	sandboxmanager "gateway/sandbox"
+	"gateway/snapshot"
+	sessionstore "gateway/store"
+
+	"sigs.k8s.io/agent-sandbox/clients/go/sandbox"
+)
+
+type config struct {
+	addr          string
+	namespace     string
+	pool          string
+	routerNS      string
+	connectivity  string
+	harness       string
+	maxConcurrent int
+	jobTimeout    time.Duration
+	jobTTL        time.Duration
+}
+
+func main() {
+	cfg := config{}
+	flag.StringVar(&cfg.addr, "addr", ":8080", "listen address")
+	flag.StringVar(&cfg.namespace, "namespace", "default", "namespace holding the warm pool and claims")
+	flag.StringVar(&cfg.pool, "pool", "claude-sandbox-pool", "SandboxWarmPool to claim from")
+	flag.StringVar(&cfg.routerNS, "router-namespace", "agent-sandbox-system", "namespace of sandbox-router")
+	flag.StringVar(&cfg.connectivity, "connectivity", "in-cluster-service", "sandbox connectivity: in-cluster-service|port-forward|router-port-forward|in-cluster-pod-ip")
+	flag.StringVar(&cfg.harness, "harness", "claude-agent-sdk", "harness_type sent to the runtime")
+	flag.IntVar(&cfg.maxConcurrent, "max-concurrent", 4, "maximum sandboxes in flight; further jobs queue")
+	flag.DurationVar(&cfg.jobTimeout, "job-timeout", 10*time.Minute, "hard cap for one job")
+	flag.DurationVar(&cfg.jobTTL, "job-ttl", time.Hour, "how long finished jobs stay queryable")
+	llmAddr := flag.String("llm-addr", ":18080", "internal LLM proxy listen address; empty disables")
+	llmUpstream := flag.String("llm-upstream", "", "upstream LLM API; default ANTHROPIC_BASE_URL or https://api.anthropic.com")
+	llmURL := flag.String("llm-url", "", "base URL the sandbox uses to reach the LLM proxy")
+	llmTokenTTL := flag.Duration("llm-token-ttl", 15*time.Minute, "per-turn LLM token TTL")
+	snapshotDir := flag.String("snapshot-dir", "/tmp/ccs-snapshots", "local snapshot store directory")
+	model := flag.String("model", strings.TrimSpace(os.Getenv("ANTHROPIC_DEFAULT_SONNET_MODEL")), "model sent to the runtime; empty uses the harness default")
+	flag.Parse()
+
+	upstream := strings.TrimSpace(*llmUpstream)
+	if upstream == "" {
+		upstream = strings.TrimSpace(os.Getenv("ANTHROPIC_BASE_URL"))
+	}
+	if upstream == "" {
+		upstream = "https://api.anthropic.com"
+	}
+	authMode := "x-api-key"
+	upstreamToken := strings.TrimSpace(os.Getenv("ANTHROPIC_API_KEY"))
+	if upstreamToken == "" {
+		upstreamToken = strings.TrimSpace(os.Getenv("ANTHROPIC_AUTH_TOKEN"))
+		authMode = "bearer"
+	}
+
+	// The SDK only manages sandbox lifecycle here; the data path is our own
+	// HTTP client against the sandbox's headless Service (see runner.go).
+	conn := sandbox.ConnectivityInClusterService
+	switch cfg.connectivity {
+	case "in-cluster-service":
+		conn = sandbox.ConnectivityInClusterService
+	case "port-forward":
+		conn = sandbox.ConnectivityPortForward
+	case "router-port-forward":
+		conn = sandbox.ConnectivityRouterPortForward
+	case "in-cluster-pod-ip":
+		conn = sandbox.ConnectivityInClusterPodIP
+	default:
+		log.Fatalf("unknown -connectivity %q", cfg.connectivity)
+	}
+	client, err := sandbox.NewClient(context.Background(), sandbox.Options{
+		Namespace:       cfg.namespace,
+		WarmPoolName:    cfg.pool,
+		RouterNamespace: cfg.routerNS,
+		Connectivity:    conn,
+		ShutdownAfter:   cfg.jobTimeout + 5*time.Minute, // safety net if we die mid-job
+	})
+	if err != nil {
+		log.Fatalf("sandbox client: %v", err)
+	}
+	// Do not call client.DeleteAll on exit: with multiple gateway replicas it
+	// would kill in-flight sandboxes owned by other replicas. Session leases
+	// are reclaimed by the idle reaper / ShutdownAfter instead.
+
+	api := &api{
+		cfg:        cfg,
+		store:      newStore(cfg.jobTTL),
+		client:     client,
+		sem:        make(chan struct{}, cfg.maxConcurrent),
+		httpClient: newHTTPClient(),
+	}
+
+	// P0 Session API. PostgreSQL is authoritative when DATABASE_URL is set;
+	// the in-memory store is for local development only.
+	var sessionStore sessionstore.Store
+	if dsn := os.Getenv("DATABASE_URL"); dsn != "" {
+		pg, err := sessionstore.NewPostgres(context.Background(), dsn)
+		if err != nil {
+			log.Fatalf("session store: %v", err)
+		}
+		defer pg.Close()
+		sessionStore = pg
+	} else {
+		log.Print("DATABASE_URL not set; using in-memory session store (dev only)")
+		sessionStore = sessionstore.NewMemory()
+	}
+	sessionBroker := sessionbroker.NewMemory()
+	snapshotStore, err := snapshot.NewLocal(*snapshotDir)
+	if err != nil {
+		log.Fatalf("snapshot store: %v", err)
+	}
+
+	llmIssuer := llmproxy.NewIssuerFromEnv()
+	if *llmAddr != "" {
+		if upstreamToken == "" {
+			log.Print("warning: no ANTHROPIC_API_KEY/ANTHROPIC_AUTH_TOKEN; the LLM proxy will reject upstream calls")
+		}
+		proxy := llmproxy.NewProxyAuth(llmIssuer, upstream, authMode, upstreamToken)
+		go func() {
+			log.Printf("llm proxy listening on %s -> %s (%s)", *llmAddr, upstream, authMode)
+			if err := http.ListenAndServe(*llmAddr, proxy); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Printf("llm proxy stopped: %v", err)
+			}
+		}()
+	}
+
+	manager := sandboxmanager.New(client, sessionStore, sessionBroker, sandboxmanager.Config{
+		Pool:        cfg.pool,
+		Namespace:   cfg.namespace,
+		Harness:     cfg.harness,
+		TurnTimeout: cfg.jobTimeout,
+		ClaimTTL:    30 * time.Minute,
+		LLMBaseURL:  *llmURL,
+		Issuer:      llmIssuer,
+		LLMTokenTTL: *llmTokenTTL,
+		Snapshots:   snapshotStore,
+		Model:       *model,
+	})
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 200, map[string]any{"status": "ok"})
+	})
+	mux.HandleFunc("POST /v1/jobs", api.createJob)
+	mux.HandleFunc("GET /v1/jobs/{id}", api.getJob)
+	mux.HandleFunc("GET /v1/jobs/{id}/events", api.jobEvents)
+	mux.HandleFunc("DELETE /v1/jobs/{id}", api.cancelJob)
+
+	// Session API is enabled only when API keys are configured.
+	if authenticator, err := auth.FromEnv(); err != nil {
+		log.Printf("session API disabled: %v", err)
+	} else {
+		sapi := sessionapi.New(sessionStore, sessionBroker)
+		sapi.Dispatcher = manager
+		handler := auth.Middleware(authenticator)(sapi.Handler())
+		mux.Handle("/v1/sessions", handler)
+		mux.Handle("/v1/sessions/", handler)
+	}
+
+	srv := &http.Server{
+		Addr:              cfg.addr,
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+		// No WriteTimeout: SSE responses are intentionally long-lived.
+	}
+
+	go storeReaper(api.store)
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	go func() {
+		log.Printf("gateway listening on %s (pool=%s ns=%s maxConcurrent=%d)",
+			cfg.addr, cfg.pool, cfg.namespace, cfg.maxConcurrent)
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Fatalf("listen: %v", err)
+		}
+	}()
+
+	<-ctx.Done()
+	log.Print("shutting down")
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	_ = srv.Shutdown(shutdownCtx)
+}
+
+type api struct {
+	cfg        config
+	store      *store
+	client     *sandbox.Client
+	sem        chan struct{}
+	httpClient *http.Client
+}
+
+type createJobRequest struct {
+	Prompt         string `json:"prompt"`
+	TimeoutSeconds int    `json:"timeout_seconds,omitempty"`
+}
+
+func (a *api) createJob(w http.ResponseWriter, r *http.Request) {
+	var req createJobRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+		writeErr(w, 400, "invalid JSON body")
+		return
+	}
+	if strings.TrimSpace(req.Prompt) == "" {
+		writeErr(w, 400, "prompt is required")
+		return
+	}
+	timeout := a.cfg.jobTimeout
+	if req.TimeoutSeconds > 0 {
+		want := time.Duration(req.TimeoutSeconds) * time.Second
+		if want < timeout {
+			timeout = want
+		}
+	}
+
+	j := a.store.newJob(req.Prompt)
+	go a.runJob(j, timeout)
+
+	writeJSON(w, 202, map[string]any{
+		"job_id":  j.id,
+		"status":  j.snapshot().Status,
+		"events":  "/v1/jobs/" + j.id + "/events",
+		"timeout": timeout.String(),
+	})
+}
+
+func (a *api) getJob(w http.ResponseWriter, r *http.Request) {
+	j, err := a.store.get(r.PathValue("id"))
+	if err != nil {
+		writeErr(w, 404, err.Error())
+		return
+	}
+	writeJSON(w, 200, j.snapshot())
+}
+
+func (a *api) cancelJob(w http.ResponseWriter, r *http.Request) {
+	j, err := a.store.get(r.PathValue("id"))
+	if err != nil {
+		writeErr(w, 404, err.Error())
+		return
+	}
+	j.cancel("canceled by client")
+	writeJSON(w, 202, map[string]any{"job_id": j.id, "status": j.snapshot().Status})
+}
+
+// jobEvents streams the job as Server-Sent Events: the backlog first, so a
+// client that connects late still sees everything, then live updates.
+func (a *api) jobEvents(w http.ResponseWriter, r *http.Request) {
+	j, err := a.store.get(r.PathValue("id"))
+	if err != nil {
+		writeErr(w, 404, err.Error())
+		return
+	}
+
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeErr(w, 500, "streaming unsupported")
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache, no-transform")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(200)
+
+	ch, backlog, unsubscribe := j.subscribe()
+	defer unsubscribe()
+
+	for _, ev := range backlog {
+		writeSSE(w, ev)
+	}
+	flusher.Flush()
+	if j.finished() {
+		return
+	}
+
+	heartbeat := time.NewTicker(15 * time.Second)
+	defer heartbeat.Stop()
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case ev, open := <-ch:
+			if !open {
+				return
+			}
+			writeSSE(w, ev)
+			flusher.Flush()
+			if ev.Kind == "done" || ev.Kind == "failed" || ev.Kind == "canceled" {
+				return
+			}
+		case <-heartbeat.C:
+			// keeps idle proxies from closing the connection mid-run
+			_, _ = w.Write([]byte(": ping\n\n"))
+			flusher.Flush()
+		}
+	}
+}
+
+func writeSSE(w http.ResponseWriter, ev sseEvent) {
+	payload, err := json.Marshal(ev)
+	if err != nil {
+		return
+	}
+	_, _ = w.Write([]byte("event: " + ev.Kind + "\ndata: " + string(payload) + "\n\n"))
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeErr(w http.ResponseWriter, code int, msg string) {
+	writeJSON(w, code, map[string]any{"error": msg})
+}
+
+func storeReaper(s *store) {
+	ticker := time.NewTicker(5 * time.Minute)
+	defer ticker.Stop()
+	for range ticker.C {
+		s.reap()
+	}
+}
+
+func init() {
+	log.SetOutput(os.Stderr)
+	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
+}

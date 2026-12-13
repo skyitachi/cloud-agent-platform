@@ -1,0 +1,4 @@
+#!/bin/sh
+# Convenience wrapper: claude-run "summarize this repo"
+# Routes through the resident runtime's one-shot mode.
+exec node /opt/claude/server.mjs --once "$@"

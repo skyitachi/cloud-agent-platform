@@ -1,0 +1,49 @@
+# Dependencies
+node_modules/
+.npm/
+
+# Build outputs and binaries
+/gateway/gateway
+/go/ccs
+/dist/
+/build/
+*.test
+*.out
+coverage/
+coverage.*
+*.prof
+
+# Local runtime data / snapshots
+tmp/
+data/
+snapshots/
+*.tgz
+*.tar
+*.tar.gz
+*.log
+
+# Local environment and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+*.p12
+secrets/
+k8s/*secret*.yaml
+
+# Editor / OS
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
+
+# Claude Code local settings
+.claude/settings.local.json
+.claude/*.local.json
+
+# Test caches
+.cache/
+*.tmp

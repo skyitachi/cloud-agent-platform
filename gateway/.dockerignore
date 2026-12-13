@@ -1,0 +1,8 @@
+# Gateway image build context (gateway/, see gateway/build.sh).
+# The binary is built on the host; only the prebuilt ./gateway is copied.
+*.go
+go.mod
+go.sum
+k8s/
+README.md
+build.sh

@@ -1,0 +1,149 @@
+# Business server: an HTTP API in front of the Claude Code sandbox pool.
+#
+# It only needs to create/read/delete SandboxClaims and read Sandboxes; the data
+# path goes straight to each sandbox's headless Service, not through this
+# process's privileges.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ccs-gateway
+  namespace: default
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ccs-gateway
+  namespace: default
+rules:
+  - apiGroups: ["extensions.agents.x-k8s.io"]
+    resources: ["sandboxclaims"]
+    verbs: ["create", "get", "list", "watch", "delete"]
+  - apiGroups: ["agents.x-k8s.io"]
+    resources: ["sandboxes"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ccs-gateway
+  namespace: default
+subjects:
+  - kind: ServiceAccount
+    name: ccs-gateway
+    namespace: default
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ccs-gateway
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ccs-gateway
+  namespace: default
+  labels:
+    app: ccs-gateway
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: ccs-gateway
+  template:
+    metadata:
+      labels:
+        app: ccs-gateway
+    spec:
+      serviceAccountName: ccs-gateway
+      securityContext:
+        runAsUser: 65534
+        runAsGroup: 65534
+        fsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: gateway
+          image: ccs-gateway:v1
+          imagePullPolicy: IfNotPresent
+          env:
+            # Real provider key stays in the control plane.
+            - name: ANTHROPIC_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: ccs-gateway-llm
+                  key: api-key
+                  optional: true
+            # Required for multi-replica token validation.
+            - name: CCS_LLM_TOKEN_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: ccs-gateway-llm
+                  key: token-secret
+                  optional: true
+            # Bearer upstream (DeepSeek's Anthropic-compatible endpoint).
+            - name: ANTHROPIC_AUTH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: ccs-gateway-llm
+                  key: auth-token
+                  optional: true
+            - name: ANTHROPIC_BASE_URL
+              value: "https://api.deepseek.com/anthropic"
+            - name: DATABASE_URL
+              value: "postgres://cloud:cloud_dev_pw@ccs-postgres.default.svc:5432/cloud_agent?sslmode=disable"
+            - name: CCS_API_KEY
+              value: "dev-key"
+            - name: CCS_TENANT_ID
+              value: "tenant_dev"
+            - name: CCS_USER_ID
+              value: "user_dev"
+          args:
+            - "-addr=:8080"
+            - "-namespace=default"
+            - "-pool=claude-sandbox-pool"
+            - "-max-concurrent=2"
+            - "-job-timeout=10m"
+            - "-connectivity=in-cluster-service"
+            - "-llm-addr=:18080"
+            - "-llm-url=http://ccs-gateway.default.svc:18080"
+            - "-snapshot-dir=/snapshots"
+          ports:
+            - containerPort: 8080
+            - containerPort: 18080
+          readinessProbe:
+            httpGet: {path: /healthz, port: 8080}
+            periodSeconds: 3
+          livenessProbe:
+            httpGet: {path: /healthz, port: 8080}
+            initialDelaySeconds: 5
+            periodSeconds: 15
+          volumeMounts:
+            - name: snapshots
+              mountPath: /snapshots
+          resources:
+            requests:
+              cpu: "50m"
+              memory: "64Mi"
+            limits:
+              memory: "512Mi"
+      volumes:
+        - name: snapshots
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ccs-gateway
+  namespace: default
+spec:
+  selector:
+    app: ccs-gateway
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+    - name: llm
+      port: 18080
+      targetPort: 18080

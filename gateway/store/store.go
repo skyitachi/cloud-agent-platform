@@ -1,0 +1,113 @@
+// Package store is the authoritative persistence layer for sessions, turns,
+// messages, events, snapshots, and Pod leases. PostgreSQL is the P0
+// implementation; Memory is used by tests and local development.
+package store
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"gateway/contracts"
+)
+
+var (
+	ErrNotFound = errors.New("store: not found")
+	ErrConflict = errors.New("store: version conflict")
+)
+
+// Snapshot is one immutable workspace or harness-checkpoint version.
+type Snapshot struct {
+	ID           string
+	TenantID     string
+	SessionID    string
+	Kind         string // workspace | checkpoint
+	HarnessType  string
+	Version      int64
+	S3URI        string
+	LeaseID      string
+	FencingToken int64
+	CreatedAt    time.Time
+}
+
+// SessionVersion is the atomic pointer to the active snapshots and message
+// head. It only advances after both snapshots are durably uploaded.
+type SessionVersion struct {
+	SessionID            string
+	TenantID             string
+	WorkspaceSnapshotID  string
+	CheckpointSnapshotID string
+	HeadMessageID        string
+	WorkspaceVersion     int64
+	CheckpointVersion    int64
+	UpdatedAt            time.Time
+}
+
+// Lease maps a session to its active Sandbox Pod. In P0 fencing_token is
+// recorded but not enforced; P2 makes it authoritative.
+type Lease struct {
+	SessionID    string
+	TenantID     string
+	ClaimName    string
+	PodFQDN      string
+	LeaseID      string
+	FencingToken int64
+	ExpiresAt    time.Time
+	UpdatedAt    time.Time
+}
+
+// TurnCommit is the single transaction that makes a turn durable: messages,
+// events, both snapshots, and the session version pointer advance together.
+type TurnCommit struct {
+	TenantID   string
+	SessionID  string
+	TurnID     string
+	Status     contracts.TurnStatus
+	FinishedAt *time.Time
+
+	Messages []contracts.Message
+	Events   []contracts.Event
+
+	WorkspaceSnapshot  *Snapshot
+	CheckpointSnapshot *Snapshot
+	HeadMessageID      string
+
+	ExpectedWorkspaceVersion  int64
+	ExpectedCheckpointVersion int64
+}
+
+// Store is the persistence contract used by the control plane.
+type Store interface {
+	CreateSession(ctx context.Context, s contracts.Session) error
+	GetSession(ctx context.Context, tenantID, sessionID string) (contracts.Session, error)
+	UpdateSessionStatus(ctx context.Context, tenantID, sessionID string, status contracts.SessionStatus) error
+
+	CreateTurn(ctx context.Context, t contracts.Turn) error
+	GetTurn(ctx context.Context, tenantID, turnID string) (contracts.Turn, error)
+	UpdateTurnStatus(ctx context.Context, tenantID, turnID string, status contracts.TurnStatus, finishedAt *time.Time) error
+	ActiveTurn(ctx context.Context, tenantID, sessionID string) (contracts.Turn, error)
+
+	// SubmitTurn atomically creates a queued turn, its user message, and its
+	// first event, assigning the event seq under a per-session lock.
+	SubmitTurn(ctx context.Context, t contracts.Turn, msg contracts.Message, ev contracts.Event) (contracts.Event, error)
+	// AppendSessionEvent assigns the next seq and appends one event.
+	AppendSessionEvent(ctx context.Context, ev contracts.Event) (contracts.Event, error)
+
+	AppendMessage(ctx context.Context, m contracts.Message) error
+	ListMessages(ctx context.Context, tenantID, sessionID string, limit int) ([]contracts.Message, error)
+
+	AppendEvent(ctx context.Context, e contracts.Event) error
+	ListEvents(ctx context.Context, tenantID, sessionID string, afterSeq int64, limit int) ([]contracts.Event, error)
+
+	CreateSnapshot(ctx context.Context, s Snapshot) error
+	GetSnapshot(ctx context.Context, tenantID, snapshotID string) (Snapshot, error)
+	CommitTurn(ctx context.Context, c TurnCommit) error
+	GetSessionVersion(ctx context.Context, tenantID, sessionID string) (SessionVersion, error)
+
+	UpsertLease(ctx context.Context, l Lease) error
+	GetLease(ctx context.Context, sessionID string) (Lease, error)
+	DeleteLease(ctx context.Context, sessionID string) error
+	ListExpiredLeases(ctx context.Context, now time.Time) ([]Lease, error)
+}
+
+func key(tenantID, sessionID string) string { return tenantID + "/" + sessionID }

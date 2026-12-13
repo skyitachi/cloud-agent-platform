@@ -1,0 +1,61 @@
+# Demo-only in-cluster PostgreSQL for the real-LLM smoke.
+# Production should use a managed database / PVC and proper credentials.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ccs-postgres
+  namespace: default
+  labels:
+    app: ccs-postgres
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: ccs-postgres
+  template:
+    metadata:
+      labels:
+        app: ccs-postgres
+    spec:
+      containers:
+        - name: postgres
+          image: postgres:16-alpine
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: POSTGRES_USER
+              value: cloud
+            - name: POSTGRES_PASSWORD
+              value: cloud_dev_pw
+            - name: POSTGRES_DB
+              value: cloud_agent
+          ports:
+            - containerPort: 5432
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-U", "cloud", "-d", "cloud_agent"]
+            initialDelaySeconds: 2
+            periodSeconds: 2
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+            - name: init
+              mountPath: /docker-entrypoint-initdb.d
+              readOnly: true
+      volumes:
+        - name: data
+          emptyDir: {}
+        - name: init
+          configMap:
+            name: ccs-postgres-init
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ccs-postgres
+  namespace: default
+spec:
+  selector:
+    app: ccs-postgres
+  ports:
+    - port: 5432
+      targetPort: 5432

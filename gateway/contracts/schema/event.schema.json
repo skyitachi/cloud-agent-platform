@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cloud-agent.local/schema/event.schema.json",
+  "title": "CanonicalEvent",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["seq", "session_id", "kind", "at"],
+  "properties": {
+    "seq": { "type": "integer", "minimum": 1 },
+    "tenant_id": { "type": "string" },
+    "session_id": { "type": "string", "minLength": 1 },
+    "turn_id": { "type": "string" },
+    "kind": {
+      "enum": [
+        "turn.queued",
+        "turn.started",
+        "assistant.text.delta",
+        "assistant.reasoning.delta",
+        "tool.started",
+        "tool.output.delta",
+        "tool.completed",
+        "turn.completed",
+        "turn.failed",
+        "turn.canceled"
+      ]
+    },
+    "data": {},
+    "at": { "type": "string", "format": "date-time" }
+  }
+}

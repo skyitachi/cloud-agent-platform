@@ -1,0 +1,4 @@
+# 每行一个 prompt，空行和 # 开头的行会被忽略
+列出 /workspace 的顶层目录，用一句话说明这是什么项目。
+读取 /workspace/CLAUDE.md，总结这个项目的构建与运行方式。
+在 /workspace 根目录执行 pwd，只输出路径。

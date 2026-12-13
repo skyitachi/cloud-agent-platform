@@ -1,0 +1,55 @@
+# Sandbox image build context (repo root, see Dockerfile / k8s/deploy.sh).
+# The gateway and Go CLI are separate images/builds; they are not needed here.
+
+# Git / tooling
+.git/
+.gitignore
+.dockerignore
+
+# Node dependencies and logs
+node_modules/
+npm-debug.log*
+yarn-error.log*
+
+# Local build artifacts (the gateway and ccs binaries are large)
+gateway/
+go/
+dist/
+build/
+coverage/
+*.test
+*.out
+*.prof
+
+# Cluster manifests and docs (not copied into the sandbox image)
+k8s/
+docs/
+
+# Local dev scripts / runtime data
+run.sh
+tmp/
+data/
+snapshots/
+*.tgz
+*.tar
+*.tar.gz
+*.log
+
+# Local env / secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+*.p12
+secrets/
+
+# Editor / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Claude local settings
+.claude/

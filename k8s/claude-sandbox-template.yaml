@@ -1,0 +1,155 @@
+# Claude Code sandbox as a k8s SandboxTemplate.
+#
+# The image runs the SDK-compatible runtime server on :8888 (see
+# ../server.mjs), so the official Agent Sandbox SDKs can drive it like the
+# python runtime: claim a sandbox -> sb.Run(...) -> release.
+apiVersion: extensions.agents.x-k8s.io/v1beta1
+kind: SandboxTemplate
+metadata:
+  name: claude-sandbox-template
+  namespace: default
+spec:
+  # Headless Service per sandbox: gives the business server a stable DNS name
+  # (<sandbox>.<ns>.svc.cluster.local) so it can dial in-cluster instead of
+  # port-forwarding through the apiserver. Required by the SDK's
+  # ConnectivityInClusterService mode.
+  service: true
+
+  # Secure-by-default ingress only allows the sandbox-router, which would block
+  # the business server's direct call. Supplying rules replaces the defaults
+  # wholesale, so the router rule and the public-egress rule are restated here.
+  #
+  # Trade-off worth knowing: in the default (nil) policy the controller also
+  # pins DNS to 8.8.8.8/1.1.1.1 to stop internal DNS enumeration. With custom
+  # rules we get cluster DNS back, which is why an explicit kube-dns egress
+  # rule is required — without it name resolution silently dies.
+  networkPolicyManagement: Managed
+  networkPolicy:
+    ingress:
+      - from:
+          - namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: agent-sandbox-system
+            podSelector:
+              matchLabels:
+                app: sandbox-router
+        ports:
+          - protocol: TCP
+            port: 8888
+      # the business server (gateway/k8s/gateway.yaml)
+      - from:
+          - podSelector:
+              matchLabels:
+                app: ccs-gateway
+        ports:
+          - protocol: TCP
+            port: 8888
+    egress:
+      - to:
+          - namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: kube-system
+            podSelector:
+              matchLabels:
+                k8s-app: kube-dns
+        ports:
+          - protocol: UDP
+            port: 53
+          - protocol: TCP
+            port: 53
+      # Embedded LLM proxy in the gateway (per-turn token, real key stays there).
+      - to:
+          - podSelector:
+              matchLabels:
+                app: ccs-gateway
+        ports:
+          - protocol: TCP
+            port: 18080
+      # Local kind demo only: host-side LLM proxy (remove for production;
+      # use the in-cluster gateway Service rule above instead).
+      - to:
+          - ipBlock:
+              cidr: 172.19.0.1/32
+        ports:
+          - protocol: TCP
+            port: 18088
+      - to:
+          - ipBlock:
+              cidr: 0.0.0.0/0
+              except: ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16"]
+          - ipBlock:
+              cidr: ::/0
+              except: ["fc00::/7", "fe80::/10"]
+
+  podTemplate:
+    spec:
+      # The pod is the isolation boundary here, so the image's inner
+      # bubblewrap sandbox is turned off: bwrap cannot mount /proc inside a
+      # pod (the docker-only `systempaths=unconfined` knob has no k8s
+      # equivalent). For untrusted workloads add runtimeClassName: gvisor or
+      # kata-qemu below and keep CCS_INNER_SANDBOX=off.
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: claude-runtime
+          image: claude-code-sandbox:server
+          # local image imported into the kind node; never try to pull it
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8888
+          env:
+            - name: SANDBOX_BASE_DIR
+              value: /workspace
+            - name: HOME
+              value: /agent-home
+            - name: SANDBOX_EXEC_TIMEOUT_SECONDS
+              value: "600"
+            - name: CCS_INNER_SANDBOX
+              value: "off"
+            # 0 disables self-exit: warm-pool members are idle by design.
+            - name: SANDBOX_IDLE_TIMEOUT_SECONDS
+              value: "0"
+          readinessProbe:
+            httpGet:
+              path: "/"
+              port: 8888
+            initialDelaySeconds: 0
+            periodSeconds: 2
+            failureThreshold: 30
+          livenessProbe:
+            httpGet:
+              path: "/"
+              port: 8888
+            initialDelaySeconds: 5
+            periodSeconds: 15
+          volumeMounts:
+            - name: workspace
+              mountPath: /workspace
+            - name: agent-home
+              mountPath: /agent-home
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "1Gi"
+              ephemeral-storage: "1Gi"
+            limits:
+              memory: "4Gi"
+      volumes:
+        - name: agent-home
+          emptyDir:
+            sizeLimit: 512Mi
+      restartPolicy: "OnFailure"
+  volumeClaimTemplatesPolicy: Overrides
+  volumeClaimTemplates:
+    - metadata:
+        name: workspace
+      spec:
+        accessModes:
+          - ReadWriteOnce
+        resources:
+          requests:
+            storage: 1Gi

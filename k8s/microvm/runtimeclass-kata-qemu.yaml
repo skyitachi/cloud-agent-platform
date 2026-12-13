@@ -1,0 +1,21 @@
+# RuntimeClass for Kata Containers + QEMU.
+#
+# The handler name MUST match the runtime name configured in containerd on the
+# microVM node pool (commonly "kata-qemu"). Verify with:
+#   crictl info | jq '.config.containerd.runtimes'
+#
+# The scheduling block pins workloads that use this RuntimeClass to the KVM
+# node pool. Label those nodes with sandbox.microvm=true.
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata:
+  name: kata-qemu
+handler: kata-qemu
+scheduling:
+  nodeSelector:
+    sandbox.microvm: "true"
+  tolerations:
+    - key: sandbox.microvm
+      operator: Equal
+      value: "true"
+      effect: NoSchedule
