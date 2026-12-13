@@ -25,7 +25,10 @@ spec:
             - name: POSTGRES_USER
               value: cloud
             - name: POSTGRES_PASSWORD
-              value: cloud_dev_pw
+              valueFrom:
+                secretKeyRef:
+                  name: ccs-postgres-db
+                  key: password
             - name: POSTGRES_DB
               value: cloud_agent
           ports:

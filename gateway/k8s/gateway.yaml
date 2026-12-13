@@ -91,10 +91,18 @@ spec:
                   optional: true
             - name: ANTHROPIC_BASE_URL
               value: "https://api.deepseek.com/anthropic"
+            - name: ANTHROPIC_DEFAULT_SONNET_MODEL
+              value: "deepseek-flash"
             - name: DATABASE_URL
-              value: "postgres://cloud:cloud_dev_pw@ccs-postgres.default.svc:5432/cloud_agent?sslmode=disable"
+              valueFrom:
+                secretKeyRef:
+                  name: ccs-gateway-db
+                  key: url
             - name: CCS_API_KEY
-              value: "dev-key"
+              valueFrom:
+                secretKeyRef:
+                  name: ccs-gateway-auth
+                  key: api-key
             - name: CCS_TENANT_ID
               value: "tenant_dev"
             - name: CCS_USER_ID
