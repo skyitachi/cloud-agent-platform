@@ -173,14 +173,22 @@ func main() {
 	mux.HandleFunc("DELETE /v1/jobs/{id}", api.cancelJob)
 
 	// Session API is enabled only when API keys are configured.
+	var sessionHandler http.Handler
 	if authenticator, err := auth.FromEnv(); err != nil {
 		log.Printf("session API disabled: %v", err)
 	} else {
 		sapi := sessionapi.New(sessionStore, sessionBroker)
 		sapi.Dispatcher = manager
-		handler := auth.Middleware(authenticator)(sapi.Handler())
-		mux.Handle("/v1/sessions", handler)
-		mux.Handle("/v1/sessions/", handler)
+		sessionHandler = auth.Middleware(authenticator)(sapi.Handler())
+		mux.Handle("/v1/sessions", sessionHandler)
+		mux.Handle("/v1/sessions/", sessionHandler)
+	}
+
+	// Web chat UI, same origin. The browser calls /api/* and this process
+	// injects the server-side API key, so the key never reaches the browser.
+	mux.Handle("/", webStaticHandler())
+	if sessionHandler != nil {
+		mux.Handle("/api/", webAPIHandler(sessionHandler, strings.TrimSpace(os.Getenv("CCS_API_KEY"))))
 	}
 
 	srv := &http.Server{

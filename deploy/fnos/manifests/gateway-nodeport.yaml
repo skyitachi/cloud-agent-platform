@@ -1,0 +1,14 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: ccs-gateway-nodeport
+  namespace: default
+spec:
+  type: NodePort
+  selector:
+    app: ccs-gateway
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+      nodePort: 30080

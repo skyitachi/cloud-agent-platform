@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Cloud Agent</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div class="app">
+    <header>
+      <div class="brand"><span class="dot"></span> Cloud Agent</div>
+      <div class="actions">
+        <span id="status" class="status">连接中…</span>
+        <button id="new-session" type="button">新会话</button>
+      </div>
+    </header>
+
+    <main id="messages" class="messages">
+      <div id="empty" class="empty">
+        <div class="empty-title">和你的 Agent 开始对话</div>
+        <div class="empty-sub">输入消息后按 Enter 发送，Shift + Enter 换行。</div>
+      </div>
+    </main>
+
+    <form id="composer" class="composer" autocomplete="off">
+      <textarea id="input" rows="1" placeholder="输入消息，Enter 发送，Shift+Enter 换行"></textarea>
+      <button id="send" type="submit">发送</button>
+    </form>
+  </div>
+  <script src="/app.js"></script>
+</body>
+</html>
