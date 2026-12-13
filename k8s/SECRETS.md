@@ -22,6 +22,14 @@ kubectl -n default create secret generic ccs-gateway-auth \
 kubectl -n default create secret generic ccs-gateway-llm \
   --from-literal=auth-token='<upstream-auth-token>' \
   --from-literal=token-secret='<random-32-byte-hex>'
+
+# Optional: Feishu bot over long connection (no public URL required).
+kubectl -n default create secret generic ccs-feishu \
+  --from-literal=app-id='<feishu-app-id>' \
+  --from-literal=app-secret='<feishu-app-secret>' \
+  --from-literal=agent-id='<optional-agent-id>' \
+  --from-literal=verification-token='<optional>' \
+  --from-literal=encrypt-key='<optional>'
 ```
 
 `token-secret` must be identical across gateway replicas.

@@ -14,6 +14,7 @@ import (
 	"gateway/auth"
 	"gateway/broker"
 	"gateway/contracts"
+	"gateway/directory"
 	"gateway/store"
 )
 
@@ -27,6 +28,7 @@ type Dispatcher interface {
 type API struct {
 	Store      store.Store
 	Broker     broker.Broker
+	Directory  directory.Store
 	Dispatcher Dispatcher
 	Now        func() time.Time
 }
@@ -45,6 +47,15 @@ func (a *API) now() time.Time {
 // Handler returns the routed API. Callers must wrap it with auth.Middleware.
 func (a *API) Handler() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/me", a.me)
+	mux.HandleFunc("GET /v1/tenants", a.listTenants)
+	mux.HandleFunc("GET /v1/tenants/{id}/members", a.listMembers)
+	mux.HandleFunc("POST /v1/tenants/{id}/members", a.addMember)
+	mux.HandleFunc("PATCH /v1/tenants/{id}/members/{userId}", a.updateMember)
+	mux.HandleFunc("DELETE /v1/tenants/{id}/members/{userId}", a.removeMember)
+	mux.HandleFunc("GET /v1/agents", a.listAgents)
+	mux.HandleFunc("POST /v1/identity/feishu/code", a.createFeishuCode)
+	mux.HandleFunc("GET /v1/sessions", a.listSessions)
 	mux.HandleFunc("POST /v1/sessions", a.createSession)
 	mux.HandleFunc("GET /v1/sessions/{id}", a.getSession)
 	mux.HandleFunc("POST /v1/sessions/{id}/turns", a.submitTurn)
@@ -57,6 +68,11 @@ func (a *API) createSession(w http.ResponseWriter, r *http.Request) {
 	p, ok := auth.PrincipalFrom(r.Context())
 	if !ok {
 		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	if !canWrite(p.Role) {
+		writeErr(w, http.StatusForbidden, "read-only role")
 		return
 	}
 
@@ -116,6 +132,10 @@ func (a *API) submitTurn(w http.ResponseWriter, r *http.Request) {
 	p, ok := auth.PrincipalFrom(r.Context())
 	if !ok {
 		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	if !canWrite(p.Role) {
+		writeErr(w, http.StatusForbidden, "read-only role")
 		return
 	}
 	id := r.PathValue("id")
@@ -269,6 +289,10 @@ func (a *API) interrupt(w http.ResponseWriter, r *http.Request) {
 	p, ok := auth.PrincipalFrom(r.Context())
 	if !ok {
 		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	if !canWrite(p.Role) {
+		writeErr(w, http.StatusForbidden, "read-only role")
 		return
 	}
 	id := r.PathValue("id")

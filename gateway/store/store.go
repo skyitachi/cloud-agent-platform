@@ -80,6 +80,7 @@ type TurnCommit struct {
 type Store interface {
 	CreateSession(ctx context.Context, s contracts.Session) error
 	GetSession(ctx context.Context, tenantID, sessionID string) (contracts.Session, error)
+	ListSessions(ctx context.Context, tenantID string, limit int) ([]contracts.Session, error)
 	UpdateSessionStatus(ctx context.Context, tenantID, sessionID string, status contracts.SessionStatus) error
 
 	CreateTurn(ctx context.Context, t contracts.Turn) error

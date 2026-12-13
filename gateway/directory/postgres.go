@@ -1,0 +1,272 @@
+package directory
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"gateway/contracts"
+	"gateway/store"
+)
+
+type Postgres struct {
+	pool *pgxpool.Pool
+}
+
+func New(pool *pgxpool.Pool) *Postgres { return &Postgres{pool: pool} }
+
+func (p *Postgres) GetUser(ctx context.Context, userID string) (contracts.User, error) {
+	var u contracts.User
+	var email, name pgtype.Text
+	err := p.pool.QueryRow(ctx, `
+		SELECT id, tenant_id, email, display_name, created_at
+		FROM users WHERE id=$1`, userID,
+	).Scan(&u.ID, &u.TenantID, &email, &name, &u.CreatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return u, store.ErrNotFound
+	}
+	if err != nil {
+		return u, err
+	}
+	if email.Valid {
+		u.Email = email.String
+	}
+	if name.Valid {
+		u.DisplayName = name.String
+	}
+	return u, nil
+}
+
+func (p *Postgres) GetTenant(ctx context.Context, tenantID string) (contracts.Tenant, error) {
+	var t contracts.Tenant
+	err := p.pool.QueryRow(ctx, `
+		SELECT id, name, created_at FROM tenants WHERE id=$1`, tenantID,
+	).Scan(&t.ID, &t.Name, &t.CreatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return t, store.ErrNotFound
+	}
+	return t, err
+}
+
+func (p *Postgres) ListTenantsForUser(ctx context.Context, userID string) ([]contracts.Tenant, error) {
+	rows, err := p.pool.Query(ctx, `
+		SELECT t.id, t.name, t.created_at
+		FROM tenants t
+		JOIN tenant_members m ON m.tenant_id = t.id
+		WHERE m.user_id=$1
+		ORDER BY t.name`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []contracts.Tenant
+	for rows.Next() {
+		var t contracts.Tenant
+		if err := rows.Scan(&t.ID, &t.Name, &t.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+func (p *Postgres) ListMembers(ctx context.Context, tenantID string) ([]contracts.Member, error) {
+	rows, err := p.pool.Query(ctx, `
+		SELECT m.tenant_id, m.user_id, m.role, u.email, u.display_name, m.created_at
+		FROM tenant_members m
+		JOIN users u ON u.id = m.user_id
+		WHERE m.tenant_id=$1
+		ORDER BY m.created_at`, tenantID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []contracts.Member
+	for rows.Next() {
+		var m contracts.Member
+		var email, name pgtype.Text
+		if err := rows.Scan(&m.TenantID, &m.UserID, &m.Role, &email, &name, &m.CreatedAt); err != nil {
+			return nil, err
+		}
+		if email.Valid {
+			m.Email = email.String
+		}
+		if name.Valid {
+			m.DisplayName = name.String
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+func (p *Postgres) GetMembership(ctx context.Context, tenantID, userID string) (string, error) {
+	var role string
+	err := p.pool.QueryRow(ctx, `
+		SELECT role FROM tenant_members WHERE tenant_id=$1 AND user_id=$2`,
+		tenantID, userID).Scan(&role)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", store.ErrNotFound
+	}
+	return role, err
+}
+
+func (p *Postgres) EnsureUser(ctx context.Context, tenantID, email, displayName string) (contracts.User, error) {
+	var u contracts.User
+	var e, n pgtype.Text
+	err := p.pool.QueryRow(ctx, `
+		SELECT id, tenant_id, email, display_name, created_at
+		FROM users WHERE tenant_id=$1 AND email=$2 LIMIT 1`, tenantID, email,
+	).Scan(&u.ID, &u.TenantID, &e, &n, &u.CreatedAt)
+	if err == nil {
+		if e.Valid {
+			u.Email = e.String
+		}
+		if n.Valid {
+			u.DisplayName = n.String
+		}
+		return u, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return u, err
+	}
+
+	id := "usr_" + store.NewID()[:16]
+	now := time.Now().UTC()
+	_, err = p.pool.Exec(ctx, `
+		INSERT INTO users (id, tenant_id, email, display_name, created_at)
+		VALUES ($1,$2,$3,$4,$5)`, id, tenantID, email, displayName, now)
+	if err != nil {
+		return contracts.User{}, err
+	}
+	return contracts.User{ID: id, TenantID: tenantID, Email: email, DisplayName: displayName, CreatedAt: now}, nil
+}
+
+func (p *Postgres) AddMember(ctx context.Context, tenantID, userID, role string) error {
+	_, err := p.pool.Exec(ctx, `
+		INSERT INTO tenant_members (tenant_id, user_id, role)
+		VALUES ($1,$2,$3)
+		ON CONFLICT (tenant_id, user_id) DO UPDATE SET role=EXCLUDED.role`,
+		tenantID, userID, role)
+	return err
+}
+
+func (p *Postgres) UpdateMemberRole(ctx context.Context, tenantID, userID, role string) error {
+	tag, err := p.pool.Exec(ctx, `
+		UPDATE tenant_members SET role=$3 WHERE tenant_id=$1 AND user_id=$2`,
+		tenantID, userID, role)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return store.ErrNotFound
+	}
+	return nil
+}
+
+func (p *Postgres) RemoveMember(ctx context.Context, tenantID, userID string) error {
+	tag, err := p.pool.Exec(ctx, `
+		DELETE FROM tenant_members WHERE tenant_id=$1 AND user_id=$2`,
+		tenantID, userID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return store.ErrNotFound
+	}
+	return nil
+}
+
+func (p *Postgres) ListAgents(ctx context.Context, tenantID string) ([]contracts.Agent, error) {
+	rows, err := p.pool.Query(ctx, `
+		SELECT id, tenant_id, name, harness_type, model, created_at, updated_at
+		FROM agents WHERE tenant_id=$1 ORDER BY name`, tenantID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []contracts.Agent
+	for rows.Next() {
+		var a contracts.Agent
+		var model pgtype.Text
+		if err := rows.Scan(&a.ID, &a.TenantID, &a.Name, &a.HarnessType, &model, &a.CreatedAt, &a.UpdatedAt); err != nil {
+			return nil, err
+		}
+		if model.Valid {
+			a.Model = model.String
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+func (p *Postgres) GetIdentityLink(ctx context.Context, provider, externalUID string) (contracts.IdentityLink, error) {
+	var l contracts.IdentityLink
+	err := p.pool.QueryRow(ctx, `
+		SELECT tenant_id, user_id, provider, external_uid, created_at
+		FROM identity_links WHERE provider=$1 AND external_uid=$2`,
+		provider, externalUID,
+	).Scan(&l.TenantID, &l.UserID, &l.Provider, &l.ExternalUID, &l.CreatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return l, store.ErrNotFound
+	}
+	return l, err
+}
+
+func (p *Postgres) CreateIdentityLink(ctx context.Context, link contracts.IdentityLink) error {
+	_, err := p.pool.Exec(ctx, `
+		INSERT INTO identity_links (tenant_id, user_id, provider, external_uid)
+		VALUES ($1,$2,$3,$4)
+		ON CONFLICT (provider, external_uid) DO UPDATE SET
+			tenant_id=EXCLUDED.tenant_id, user_id=EXCLUDED.user_id`,
+		link.TenantID, link.UserID, link.Provider, link.ExternalUID)
+	return err
+}
+
+func (p *Postgres) CreateBindingCode(ctx context.Context, code, tenantID, userID, provider string, expiresAt time.Time) error {
+	_, err := p.pool.Exec(ctx, `
+		INSERT INTO identity_binding_codes (code, tenant_id, user_id, provider, expires_at)
+		VALUES ($1,$2,$3,$4,$5)`, code, tenantID, userID, provider, expiresAt)
+	return err
+}
+
+func (p *Postgres) ConsumeBindingCode(ctx context.Context, code, provider string) (contracts.IdentityLink, error) {
+	var l contracts.IdentityLink
+	err := p.pool.QueryRow(ctx, `
+		UPDATE identity_binding_codes
+		SET used_at = now()
+		WHERE code=$1 AND provider=$2 AND used_at IS NULL AND expires_at > now()
+		RETURNING tenant_id, user_id, provider`,
+		code, provider,
+	).Scan(&l.TenantID, &l.UserID, &l.Provider)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return l, store.ErrNotFound
+	}
+	return l, err
+}
+
+func (p *Postgres) GetChannelBinding(ctx context.Context, provider, channelID, threadID string) (contracts.ChannelBinding, error) {
+	var b contracts.ChannelBinding
+	err := p.pool.QueryRow(ctx, `
+		SELECT tenant_id, provider, channel_id, thread_id, session_id, created_at
+		FROM channel_bindings
+		WHERE provider=$1 AND channel_id=$2 AND thread_id=$3`,
+		provider, channelID, threadID,
+	).Scan(&b.TenantID, &b.Provider, &b.ChannelID, &b.ThreadID, &b.SessionID, &b.CreatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return b, store.ErrNotFound
+	}
+	return b, err
+}
+
+func (p *Postgres) CreateChannelBinding(ctx context.Context, b contracts.ChannelBinding) error {
+	_, err := p.pool.Exec(ctx, `
+		INSERT INTO channel_bindings (tenant_id, provider, channel_id, thread_id, session_id)
+		VALUES ($1,$2,$3,$4,$5)
+		ON CONFLICT (provider, channel_id, thread_id) DO NOTHING`,
+		b.TenantID, b.Provider, b.ChannelID, b.ThreadID, b.SessionID)
+	return err
+}

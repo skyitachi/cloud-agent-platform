@@ -2,32 +2,140 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
   <title>Cloud Agent</title>
+  <script>
+    try {
+      const t = localStorage.getItem("ccs_theme");
+      if (t === "light" || t === "dark") document.documentElement.dataset.theme = t;
+    } catch {}
+  </script>
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
-  <div class="app">
-    <header>
-      <div class="brand"><span class="dot"></span> Cloud Agent</div>
-      <div class="actions">
-        <span id="status" class="status">连接中…</span>
-        <button id="new-session" type="button">新会话</button>
+  <div class="app" id="app">
+    <aside class="sidebar" id="sidebar">
+      <div class="brand">
+        <div class="brand-mark">✦</div>
+        <div class="brand-text">
+          <strong>Cloud Agent</strong>
+          <span>Agent workspace</span>
+        </div>
       </div>
-    </header>
 
-    <main id="messages" class="messages">
-      <div id="empty" class="empty">
-        <div class="empty-title">和你的 Agent 开始对话</div>
-        <div class="empty-sub">输入消息后按 Enter 发送，Shift + Enter 换行。</div>
+      <div class="workspace">
+        <label class="label" for="tenant-select">组织 / 工作区</label>
+        <div class="select-wrap">
+          <select id="tenant-select" aria-label="切换组织"></select>
+        </div>
       </div>
+
+      <button class="new-chat" id="new-chat" type="button">
+        <span class="plus">＋</span> 新对话
+      </button>
+
+      <div class="session-head">
+        <span>会话</span>
+        <span id="session-count" class="muted"></span>
+      </div>
+      <div class="session-list" id="session-list"></div>
+
+      <div class="sidebar-footer">
+        <div class="user-card" id="user-card">
+          <div class="avatar" id="user-avatar">?</div>
+          <div class="user-meta">
+            <div id="user-name">…</div>
+            <div id="user-role" class="muted">…</div>
+          </div>
+        </div>
+        <div class="footer-actions">
+          <button class="icon-btn" id="members-btn" title="成员" aria-label="成员">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M16 19v-1.5a4 4 0 0 0-4-4H7a4 4 0 0 0-4 4V19"/><circle cx="9.5" cy="7.5" r="3.5"/><path d="M17 11a3.5 3.5 0 1 0 0-7"/><path d="M21 19v-1.5a4 4 0 0 0-3-3.87"/></svg>
+          </button>
+          <button class="icon-btn" id="theme-btn" title="切换主题" aria-label="切换主题">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a9 9 0 1 0 9 9 7 7 0 0 1-9-9Z"/></svg>
+          </button>
+        </div>
+      </div>
+    </aside>
+
+    <div class="backdrop" id="backdrop" hidden></div>
+
+    <main class="main">
+      <header class="topbar">
+        <button class="icon-btn menu-btn" id="menu-btn" title="菜单" aria-label="菜单">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+        </button>
+        <div class="title-block">
+          <h1 id="session-title">新对话</h1>
+          <p id="session-sub" class="muted">与你的 Agent 开始协作</p>
+        </div>
+        <div class="topbar-actions">
+          <div class="select-wrap compact">
+            <select id="agent-select" aria-label="选择 Agent"></select>
+          </div>
+          <span class="status" id="status">
+            <span class="status-dot"></span>
+            <span id="status-text">就绪</span>
+          </span>
+        </div>
+      </header>
+
+      <section class="messages" id="messages" aria-live="polite">
+        <div class="empty" id="empty">
+          <div class="empty-mark">✦</div>
+          <h2>今天想让 Agent 做什么？</h2>
+          <p class="muted">可以总结代码、写脚本、排查问题，或者只是聊一聊。</p>
+          <div class="suggestions" id="suggestions">
+            <button type="button" data-prompt="总结当前工作区，并给出下一步建议。">总结当前工作区</button>
+            <button type="button" data-prompt="帮我写一个可执行的巡检脚本。">写一个巡检脚本</button>
+            <button type="button" data-prompt="解释这个项目的整体架构。">解释项目架构</button>
+          </div>
+        </div>
+      </section>
+
+      <form class="composer" id="composer" autocomplete="off">
+        <textarea id="input" rows="1" placeholder="给 Agent 发消息…" aria-label="消息"></textarea>
+        <button class="send" id="send" type="submit" title="发送" aria-label="发送">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5"/><path d="m5 12 7-7 7 7"/></svg>
+        </button>
+        <div class="composer-hint">Enter 发送 · Shift + Enter 换行</div>
+      </form>
     </main>
-
-    <form id="composer" class="composer" autocomplete="off">
-      <textarea id="input" rows="1" placeholder="输入消息，Enter 发送，Shift+Enter 换行"></textarea>
-      <button id="send" type="submit">发送</button>
-    </form>
   </div>
+
+  <div class="modal" id="members-modal" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="members-title">
+      <header class="modal-head">
+        <div>
+          <h2 id="members-title">成员</h2>
+          <p class="muted" id="members-sub">当前工作区</p>
+        </div>
+        <button class="icon-btn" id="members-close" aria-label="关闭">✕</button>
+      </header>
+      <div class="members" id="members-list"></div>
+      <div class="bind-card">
+        <div>
+          <strong>飞书绑定</strong>
+          <p class="muted">生成一次性绑定码，在飞书中发给 Bot 完成绑定。</p>
+        </div>
+        <button class="primary" id="feishu-bind" type="button">生成绑定码</button>
+      </div>
+      <div class="bind-code" id="feishu-code" hidden></div>
+      <form class="member-form" id="member-form">
+        <input id="member-email" type="email" placeholder="邮箱" required>
+        <select id="member-role" aria-label="角色">
+          <option value="member">成员</option>
+          <option value="admin">管理员</option>
+          <option value="viewer">只读</option>
+        </select>
+        <button class="primary" type="submit">添加</button>
+      </form>
+    </div>
+  </div>
+
+  <div class="toast" id="toast" hidden></div>
   <script src="/app.js"></script>
 </body>
 </html>

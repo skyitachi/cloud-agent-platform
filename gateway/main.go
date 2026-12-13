@@ -26,6 +26,8 @@ import (
 	sessionapi "gateway/api"
 	"gateway/auth"
 	sessionbroker "gateway/broker"
+	feishu "gateway/channel/feishu"
+	"gateway/directory"
 	"gateway/llmproxy"
 	sandboxmanager "gateway/sandbox"
 	"gateway/snapshot"
@@ -119,6 +121,7 @@ func main() {
 	// P0 Session API. PostgreSQL is authoritative when DATABASE_URL is set;
 	// the in-memory store is for local development only.
 	var sessionStore sessionstore.Store
+	var directoryStore directory.Store
 	if dsn := os.Getenv("DATABASE_URL"); dsn != "" {
 		pg, err := sessionstore.NewPostgres(context.Background(), dsn)
 		if err != nil {
@@ -126,9 +129,11 @@ func main() {
 		}
 		defer pg.Close()
 		sessionStore = pg
+		directoryStore = directory.New(pg.Pool())
 	} else {
 		log.Print("DATABASE_URL not set; using in-memory session store (dev only)")
 		sessionStore = sessionstore.NewMemory()
+		directoryStore = directory.NewMemory()
 	}
 	sessionBroker := sessionbroker.NewMemory()
 	snapshotStore, err := snapshot.NewLocal(*snapshotDir)
@@ -163,6 +168,22 @@ func main() {
 		Model:       *model,
 	})
 
+	feishuBot := feishu.New(feishu.Config{
+		AppID:             os.Getenv("FEISHU_APP_ID"),
+		AppSecret:         os.Getenv("FEISHU_APP_SECRET"),
+		VerificationToken: os.Getenv("FEISHU_VERIFICATION_TOKEN"),
+		EncryptKey:        os.Getenv("FEISHU_ENCRYPT_KEY"),
+		AgentID:           os.Getenv("FEISHU_AGENT_ID"),
+		TurnTimeout:       cfg.jobTimeout,
+	}, directoryStore, sessionStore, sessionBroker, manager)
+	if feishuBot.Enabled() {
+		go func() {
+			if err := feishuBot.Start(context.Background()); err != nil {
+				log.Printf("feishu: %v", err)
+			}
+		}()
+	}
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"status": "ok"})
@@ -179,9 +200,10 @@ func main() {
 	} else {
 		sapi := sessionapi.New(sessionStore, sessionBroker)
 		sapi.Dispatcher = manager
-		sessionHandler = auth.Middleware(authenticator)(sapi.Handler())
-		mux.Handle("/v1/sessions", sessionHandler)
-		mux.Handle("/v1/sessions/", sessionHandler)
+		sapi.Directory = directoryStore
+		sessionHandler = auth.Middleware(authenticator)(sapi.TenantMiddleware(sapi.Handler()))
+		// The legacy /v1/jobs routes above are more specific and still win.
+		mux.Handle("/v1/", sessionHandler)
 	}
 
 	// Web chat UI, same origin. The browser calls /api/* and this process

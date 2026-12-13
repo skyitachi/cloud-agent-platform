@@ -62,6 +62,22 @@ func (m *Memory) GetSession(_ context.Context, tenantID, sessionID string) (cont
 	return s, nil
 }
 
+func (m *Memory) ListSessions(_ context.Context, tenantID string, limit int) ([]contracts.Session, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var out []contracts.Session
+	for _, s := range m.sessions {
+		if s.TenantID == tenantID {
+			out = append(out, s)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].UpdatedAt.After(out[j].UpdatedAt) })
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
 func (m *Memory) UpdateSessionStatus(_ context.Context, tenantID, sessionID string, status contracts.SessionStatus) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()

@@ -33,6 +33,9 @@ func NewPostgres(ctx context.Context, dsn string) (*Postgres, error) {
 
 func (p *Postgres) Close() { p.pool.Close() }
 
+// Pool exposes the shared pool to the directory package.
+func (p *Postgres) Pool() *pgxpool.Pool { return p.pool }
+
 type scanner interface {
 	Scan(dest ...any) error
 }
@@ -153,6 +156,30 @@ func (p *Postgres) GetSession(ctx context.Context, tenantID, sessionID string) (
 		return s, ErrNotFound
 	}
 	return s, err
+}
+
+func (p *Postgres) ListSessions(ctx context.Context, tenantID string, limit int) ([]contracts.Session, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	rows, err := p.pool.Query(ctx, `
+		SELECT id, tenant_id, agent_id, owner_id, status, title, workspace_ref, created_at, updated_at
+		FROM sessions WHERE tenant_id=$1
+		ORDER BY updated_at DESC LIMIT $2`, tenantID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []contracts.Session
+	for rows.Next() {
+		s, err := scanSession(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
 }
 
 func (p *Postgres) UpdateSessionStatus(ctx context.Context, tenantID, sessionID string, status contracts.SessionStatus) error {
