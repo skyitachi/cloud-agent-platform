@@ -39,6 +39,17 @@ roleRef:
   kind: Role
   name: ccs-gateway
 ---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: ccs-gateway-snapshots
+  namespace: default
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 2Gi
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -48,6 +59,9 @@ metadata:
     app: ccs-gateway
 spec:
   replicas: 1
+  # Snapshots live on an RWO volume; never run two gateway pods on it at once.
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: ccs-gateway
@@ -169,7 +183,8 @@ spec:
               memory: "512Mi"
       volumes:
         - name: snapshots
-          emptyDir: {}
+          persistentVolumeClaim:
+            claimName: ccs-gateway-snapshots
 ---
 apiVersion: v1
 kind: Service

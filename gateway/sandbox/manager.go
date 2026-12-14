@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
 	"strings"
 	"time"
 
@@ -207,6 +208,15 @@ func (m *Manager) restore(ctx context.Context, sb *agentsandbox.Sandbox, tenantI
 		}
 		data, err := m.cfg.Snapshots.Get(ctx, s.S3URI)
 		if err != nil {
+			// Losing a snapshot object (e.g. a gateway pod restart on
+			// non-persistent storage) must not brick the session forever:
+			// start from an empty workspace/checkpoint and re-snapshot at
+			// the end of this turn.
+			if errors.Is(err, os.ErrNotExist) {
+				log.Printf("[sandbox] session %s: snapshot object %s missing, restoring empty %s",
+					sessionID, s.S3URI, target)
+				return nil
+			}
 			return err
 		}
 		return sb.Write(ctx, target, data, agentsandbox.WithTimeout(2*time.Minute))
