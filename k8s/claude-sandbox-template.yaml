@@ -65,6 +65,8 @@ spec:
         ports:
           - protocol: TCP
             port: 18080
+          - protocol: TCP
+            port: 8080
       # Local kind demo only: host-side LLM proxy (remove for production;
       # use the in-cluster gateway Service rule above instead).
       - to:
@@ -139,17 +141,10 @@ spec:
             limits:
               memory: "4Gi"
       volumes:
+        - name: workspace
+          emptyDir:
+            sizeLimit: 4Gi
         - name: agent-home
           emptyDir:
             sizeLimit: 512Mi
       restartPolicy: "OnFailure"
-  volumeClaimTemplatesPolicy: Overrides
-  volumeClaimTemplates:
-    - metadata:
-        name: workspace
-      spec:
-        accessModes:
-          - ReadWriteOnce
-        resources:
-          requests:
-            storage: 1Gi

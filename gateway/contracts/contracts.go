@@ -61,6 +61,7 @@ type Session struct {
 	Status       SessionStatus `json:"status"`
 	Title        string        `json:"title,omitempty"`
 	WorkspaceRef string        `json:"workspace_ref,omitempty"`
+	WorkspaceID  string        `json:"workspace_id,omitempty"`
 	CreatedAt    time.Time     `json:"created_at"`
 	UpdatedAt    time.Time     `json:"updated_at"`
 }
@@ -200,13 +201,15 @@ type HarnessAdapter interface {
 // ---- API request/response shapes (control plane) ----
 
 type CreateSessionRequest struct {
-	AgentID string `json:"agent_id"`
-	Title   string `json:"title,omitempty"`
+	AgentID     string `json:"agent_id"`
+	Title       string `json:"title,omitempty"`
+	WorkspaceID string `json:"workspace_id,omitempty"`
 }
 
 type CreateSessionResponse struct {
-	SessionID string        `json:"session_id"`
-	Status    SessionStatus `json:"status"`
+	SessionID   string        `json:"session_id"`
+	Status      SessionStatus `json:"status"`
+	WorkspaceID string        `json:"workspace_id,omitempty"`
 }
 
 type SubmitTurnRequest struct {

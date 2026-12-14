@@ -1,0 +1,500 @@
+package api
+
+import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"io"
+	"net/http"
+	"path"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"gateway/auth"
+	"gateway/contracts"
+	"gateway/store"
+	"gateway/workspace"
+)
+
+var slugRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
+
+func (a *API) requireWorkspaces(w http.ResponseWriter) bool {
+	if a.Workspaces == nil {
+		writeErr(w, http.StatusServiceUnavailable, "workspace store unavailable")
+		return false
+	}
+	return true
+}
+
+func (a *API) workspaceAccess(w http.ResponseWriter, r *http.Request, write bool) (auth.Principal, contracts.Workspace, bool) {
+	p, ok := auth.PrincipalFrom(r.Context())
+	if !ok {
+		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		return p, contracts.Workspace{}, false
+	}
+	if write && !canWrite(p.Role) {
+		writeErr(w, http.StatusForbidden, "read-only role")
+		return p, contracts.Workspace{}, false
+	}
+	id := r.PathValue("id")
+	ws, err := a.Store.GetWorkspace(r.Context(), p.TenantID, id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "workspace not found")
+		return p, contracts.Workspace{}, false
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "get workspace: "+err.Error())
+		return p, contracts.Workspace{}, false
+	}
+	return p, ws, true
+}
+
+func (a *API) listWorkspaces(w http.ResponseWriter, r *http.Request) {
+	p, ok := auth.PrincipalFrom(r.Context())
+	if !ok {
+		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	// Every tenant/user has a default workspace so a new chat always works.
+	if _, err := a.Store.EnsureDefaultWorkspace(r.Context(), p.TenantID, p.UserID); err != nil {
+		writeErr(w, http.StatusInternalServerError, "default workspace: "+err.Error())
+		return
+	}
+	workspaces, err := a.Store.ListWorkspaces(r.Context(), p.TenantID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "list workspaces: "+err.Error())
+		return
+	}
+	if workspaces == nil {
+		workspaces = []contracts.Workspace{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"workspaces": workspaces})
+}
+
+type workspaceRequest struct {
+	Name       string `json:"name"`
+	Slug       string `json:"slug"`
+	QuotaBytes int64  `json:"quota_bytes"`
+}
+
+func (a *API) createWorkspace(w http.ResponseWriter, r *http.Request) {
+	p, ok := auth.PrincipalFrom(r.Context())
+	if !ok {
+		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	if !canWrite(p.Role) {
+		writeErr(w, http.StatusForbidden, "read-only role")
+		return
+	}
+	var req workspaceRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		writeErr(w, http.StatusBadRequest, "name is required")
+		return
+	}
+	id := "ws_" + store.NewID()[:16]
+	slug := strings.ToLower(strings.TrimSpace(req.Slug))
+	if slug == "" {
+		slug = "ws-" + strings.TrimPrefix(id, "ws_")[:8]
+	}
+	if !slugRe.MatchString(slug) {
+		writeErr(w, http.StatusBadRequest, "slug must match [a-z0-9][a-z0-9-]{0,62}")
+		return
+	}
+	quota := req.QuotaBytes
+	if quota <= 0 {
+		quota = 2 << 30
+	}
+	now := a.now()
+	ws := contracts.Workspace{
+		ID: id, TenantID: p.TenantID, OwnerID: p.UserID,
+		Name: name, Slug: slug, Status: "active",
+		QuotaBytes: quota, CreatedAt: now, UpdatedAt: now,
+	}
+	if err := a.Store.CreateWorkspace(r.Context(), ws); err != nil {
+		if errors.Is(err, store.ErrConflict) {
+			writeErr(w, http.StatusConflict, "workspace slug already exists")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "create workspace: "+err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"workspace": ws})
+}
+
+func (a *API) getWorkspace(w http.ResponseWriter, r *http.Request) {
+	_, ws, ok := a.workspaceAccess(w, r, false)
+	if !ok {
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"workspace": ws})
+}
+
+func (a *API) updateWorkspace(w http.ResponseWriter, r *http.Request) {
+	_, ws, ok := a.workspaceAccess(w, r, true)
+	if !ok {
+		return
+	}
+	var req workspaceRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	if name := strings.TrimSpace(req.Name); name != "" {
+		if err := a.Store.UpdateWorkspaceName(r.Context(), ws.TenantID, ws.ID, name); err != nil {
+			writeErr(w, http.StatusInternalServerError, "update workspace: "+err.Error())
+			return
+		}
+		ws.Name = name
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"workspace": ws})
+}
+
+func (a *API) deleteWorkspace(w http.ResponseWriter, r *http.Request) {
+	p, ws, ok := a.workspaceAccess(w, r, true)
+	if !ok {
+		return
+	}
+	if !canManage(p.Role) && ws.OwnerID != p.UserID {
+		writeErr(w, http.StatusForbidden, "only the owner, admin or workspace owner can delete")
+		return
+	}
+	if err := a.Store.DeleteWorkspace(r.Context(), ws.TenantID, ws.ID); err != nil {
+		if errors.Is(err, store.ErrConflict) {
+			writeErr(w, http.StatusConflict, "workspace has an active turn")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "delete workspace: "+err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "deleted", "workspace_id": ws.ID})
+}
+
+func (a *API) workspaceManifest(r *http.Request, ws contracts.Workspace) (workspace.Manifest, error) {
+	if ws.CurrentSnapshotID == "" {
+		return workspace.Manifest{WorkspaceID: ws.ID, Version: 0, Entries: []workspace.Entry{}}, nil
+	}
+	snap, err := a.Store.GetWorkspaceSnapshot(r.Context(), ws.TenantID, ws.CurrentSnapshotID)
+	if err != nil {
+		return workspace.Manifest{}, err
+	}
+	m, err := a.Workspaces.GetManifest(r.Context(), snap.ManifestURI)
+	if err != nil {
+		return workspace.Manifest{}, err
+	}
+	if m.Entries == nil {
+		m.Entries = []workspace.Entry{}
+	}
+	return m, nil
+}
+
+func cleanRelPath(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	raw = strings.ReplaceAll(raw, "\\", "/")
+	raw = strings.TrimPrefix(raw, "/")
+	if raw == "" {
+		return "", errors.New("empty path")
+	}
+	clean := path.Clean(raw)
+	if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") || strings.HasPrefix(clean, "/") {
+		return "", errors.New("invalid path")
+	}
+	if strings.ContainsRune(clean, 0) {
+		return "", errors.New("invalid path")
+	}
+	return clean, nil
+}
+
+func cleanUploadPath(raw string) (string, error) {
+	clean, err := cleanRelPath(raw)
+	if err != nil {
+		return "", err
+	}
+	if clean == ".workspace" || strings.HasPrefix(clean, ".workspace/") ||
+		strings.HasPrefix(clean, ".ccs-") {
+		return "", errors.New("reserved path")
+	}
+	return clean, nil
+}
+
+var textExts = map[string]bool{
+	".md": true, ".txt": true, ".json": true, ".jsonl": true, ".yaml": true,
+	".yml": true, ".toml": true, ".csv": true, ".log": true, ".go": true,
+	".js": true, ".mjs": true, ".ts": true, ".py": true, ".sh": true,
+	".html": true, ".css": true, ".xml": true, ".ini": true, ".conf": true,
+}
+
+func (a *API) listWorkspaceFiles(w http.ResponseWriter, r *http.Request) {
+	_, ws, ok := a.workspaceAccess(w, r, false)
+	if !ok {
+		return
+	}
+	if !a.requireWorkspaces(w) {
+		return
+	}
+	m, err := a.workspaceManifest(r, ws)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "load manifest: "+err.Error())
+		return
+	}
+	prefix := strings.Trim(strings.TrimSpace(r.URL.Query().Get("path")), "/")
+	entries := make([]workspace.Entry, 0, len(m.Entries))
+	for _, e := range m.Entries {
+		if prefix == "" || e.Path == prefix || strings.HasPrefix(e.Path, prefix+"/") {
+			entries = append(entries, e)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"workspace_id": ws.ID, "version": ws.CurrentVersion, "entries": entries,
+	})
+}
+
+func (a *API) downloadWorkspaceFile(w http.ResponseWriter, r *http.Request) {
+	_, ws, ok := a.workspaceAccess(w, r, false)
+	if !ok {
+		return
+	}
+	if !a.requireWorkspaces(w) {
+		return
+	}
+	rel, err := cleanRelPath(r.PathValue("path"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid path")
+		return
+	}
+	m, err := a.workspaceManifest(r, ws)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "load manifest: "+err.Error())
+		return
+	}
+	var entry *workspace.Entry
+	for i := range m.Entries {
+		if m.Entries[i].Path == rel {
+			entry = &m.Entries[i]
+			break
+		}
+	}
+	if entry == nil {
+		writeErr(w, http.StatusNotFound, "file not found")
+		return
+	}
+	if entry.Type != "file" {
+		writeErr(w, http.StatusBadRequest, "not a file")
+		return
+	}
+	rc, size, err := a.Workspaces.OpenBlob(r.Context(), ws.TenantID, entry.SHA256)
+	if errors.Is(err, workspace.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "blob missing")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "open blob: "+err.Error())
+		return
+	}
+	defer rc.Close()
+	ext := strings.ToLower(path.Ext(rel))
+	if textExts[ext] {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	} else {
+		w.Header().Set("Content-Type", "application/octet-stream")
+	}
+	w.Header().Set("Content-Disposition", `attachment; filename="`+strings.ReplaceAll(path.Base(rel), `"`, "")+`"`)
+	w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.Copy(w, rc)
+}
+
+func (a *API) uploadWorkspaceFile(w http.ResponseWriter, r *http.Request) {
+	p, ws, ok := a.workspaceAccess(w, r, true)
+	if !ok {
+		return
+	}
+	if !a.requireWorkspaces(w) {
+		return
+	}
+	rel, err := cleanUploadPath(r.PathValue("path"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid path: "+err.Error())
+		return
+	}
+	lease, err := a.Store.AcquireWorkspaceLease(r.Context(), contracts.WorkspaceLease{
+		WorkspaceID: ws.ID, TenantID: ws.TenantID, HolderID: "api:" + p.UserID,
+		ExpiresAt: a.now().Add(2 * time.Minute),
+	})
+	if errors.Is(err, store.ErrConflict) {
+		writeErr(w, http.StatusConflict, "workspace is busy with an active turn")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "acquire workspace lease: "+err.Error())
+		return
+	}
+	defer func() { _ = a.Store.ReleaseWorkspaceLease(r.Context(), ws.ID, lease.FencingToken) }()
+
+	// Re-read after acquiring the lease to get the current version.
+	ws, err = a.Store.GetWorkspace(r.Context(), ws.TenantID, ws.ID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "get workspace: "+err.Error())
+		return
+	}
+	body := http.MaxBytesReader(w, r.Body, 100<<20)
+	data, err := io.ReadAll(body)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "read body: "+err.Error())
+		return
+	}
+	sum := sha256.Sum256(data)
+	sha := hex.EncodeToString(sum[:])
+	if err := a.Workspaces.PutBlob(r.Context(), ws.TenantID, sha, bytes.NewReader(data)); err != nil {
+		writeErr(w, http.StatusInternalServerError, "store blob: "+err.Error())
+		return
+	}
+
+	m, err := a.workspaceManifest(r, ws)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "load manifest: "+err.Error())
+		return
+	}
+	entryMap := map[string]workspace.Entry{}
+	for _, e := range m.Entries {
+		entryMap[e.Path] = e
+	}
+	// Ensure parent directories exist in the manifest tree.
+	parts := strings.Split(rel, "/")
+	for i := 1; i < len(parts); i++ {
+		dir := strings.Join(parts[:i], "/")
+		if _, ok := entryMap[dir]; !ok {
+			entryMap[dir] = workspace.Entry{Path: dir, Type: "dir", Mode: 0o755}
+		}
+	}
+	entry := workspace.Entry{
+		Path: rel, Type: "file", Size: int64(len(data)),
+		Mode: 0o644, SHA256: sha,
+	}
+	entryMap[rel] = entry
+
+	entries := make([]workspace.Entry, 0, len(entryMap))
+	var sizeBytes int64
+	fileCount := 0
+	for _, e := range entryMap {
+		entries = append(entries, e)
+		if e.Type == "file" {
+			sizeBytes += e.Size
+			fileCount++
+		}
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Path < entries[j].Path })
+	if ws.QuotaBytes > 0 && sizeBytes > ws.QuotaBytes {
+		writeErr(w, http.StatusRequestEntityTooLarge, "workspace quota exceeded")
+		return
+	}
+	nextVersion := ws.CurrentVersion + 1
+	uri, err := a.Workspaces.PutManifest(r.Context(), ws.TenantID, ws.ID, nextVersion, workspace.Manifest{
+		Version: nextVersion, WorkspaceID: ws.ID, Entries: entries, UpdatedAt: a.now(),
+	})
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "store manifest: "+err.Error())
+		return
+	}
+	if err := a.Store.CommitWorkspaceVersion(r.Context(), contracts.WorkspaceVersionCommit{
+		TenantID: ws.TenantID, WorkspaceID: ws.ID, ExpectedVersion: ws.CurrentVersion,
+		ManifestURI: uri, SizeBytes: sizeBytes, FileCount: fileCount,
+		FencingToken: lease.FencingToken,
+	}); err != nil {
+		if errors.Is(err, store.ErrConflict) {
+			writeErr(w, http.StatusConflict, "workspace version conflict")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "commit workspace version: "+err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"entry": entry, "version": nextVersion, "size_bytes": sizeBytes,
+	})
+}
+
+func (a *API) archiveWorkspace(w http.ResponseWriter, r *http.Request) {
+	_, ws, ok := a.workspaceAccess(w, r, false)
+	if !ok {
+		return
+	}
+	if !a.requireWorkspaces(w) {
+		return
+	}
+	m, err := a.workspaceManifest(r, ws)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "load manifest: "+err.Error())
+		return
+	}
+	w.Header().Set("Content-Type", "application/gzip")
+	w.Header().Set("Content-Disposition", `attachment; filename="`+ws.Slug+`.tar.gz"`)
+	w.WriteHeader(http.StatusOK)
+	zw := gzip.NewWriter(w)
+	defer zw.Close()
+	tw := tar.NewWriter(zw)
+	defer tw.Close()
+	entries := append([]workspace.Entry(nil), m.Entries...)
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Path < entries[j].Path })
+	for _, e := range entries {
+		hdr := &tar.Header{Name: e.Path, Mode: int64(e.Mode), ModTime: time.Now()}
+		switch e.Type {
+		case "dir":
+			hdr.Typeflag = tar.TypeDir
+			hdr.Name = strings.TrimSuffix(e.Path, "/") + "/"
+			if err := tw.WriteHeader(hdr); err != nil {
+				return
+			}
+		case "symlink":
+			hdr.Typeflag = tar.TypeSymlink
+			hdr.Linkname = e.Target
+			if err := tw.WriteHeader(hdr); err != nil {
+				return
+			}
+		case "file":
+			hdr.Typeflag = tar.TypeReg
+			hdr.Size = e.Size
+			rc, _, err := a.Workspaces.OpenBlob(r.Context(), ws.TenantID, e.SHA256)
+			if err != nil {
+				continue
+			}
+			if err := tw.WriteHeader(hdr); err != nil {
+				_ = rc.Close()
+				return
+			}
+			_, _ = io.Copy(tw, rc)
+			_ = rc.Close()
+		}
+	}
+}
+
+func (a *API) createWorkspaceFeishuCode(w http.ResponseWriter, r *http.Request) {
+	p, ws, ok := a.workspaceAccess(w, r, true)
+	if !ok {
+		return
+	}
+	if a.Directory == nil {
+		writeErr(w, http.StatusServiceUnavailable, "directory unavailable")
+		return
+	}
+	code := "wsbind-" + store.NewID()[:12]
+	expiresAt := a.now().Add(10 * time.Minute)
+	if err := a.Directory.CreateWorkspaceBindingCode(r.Context(), code, ws.TenantID, ws.ID, p.UserID, "feishu", expiresAt); err != nil {
+		writeErr(w, http.StatusInternalServerError, "create workspace binding code: "+err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"code": code, "expires_at": expiresAt, "provider": "feishu",
+		"workspace_id": ws.ID,
+	})
+}

@@ -92,7 +92,10 @@ PY
 echo "==> database init configmap"
 "${KC[@]}" -n default create configmap ccs-postgres-init \
   --from-file=0001_init.sql="$MAN/0001_init.sql" \
+  --from-file=0002_orgs.sql="$MAN/0002_orgs.sql" \
   --from-file=0002_seed.sql="$MAN/0002_seed.sql" \
+  --from-file=0003_identity_codes.sql="$MAN/0003_identity_codes.sql" \
+  --from-file=0004_workspaces.sql="$MAN/0004_workspaces.sql" \
   --dry-run=client -o yaml | "${KC[@]}" apply -f -
 
 WORK="$(mktemp -d)"
@@ -144,6 +147,16 @@ echo "==> agent-sandbox controller"
 echo "==> postgres"
 "${KC[@]}" apply -f "$MAN/postgres.yaml" >/dev/null
 "${KC[@]}" -n default rollout status deploy/ccs-postgres --timeout=180s
+
+echo "==> migrations (idempotent; also covers existing databases)"
+"${KC[@]}" -n default exec -i deploy/ccs-postgres -- \
+  psql -U cloud -d cloud_agent -v ON_ERROR_STOP=1 < "$MAN/0002_orgs.sql"
+"${KC[@]}" -n default exec -i deploy/ccs-postgres -- \
+  psql -U cloud -d cloud_agent -v ON_ERROR_STOP=1 < "$MAN/0003_identity_codes.sql"
+"${KC[@]}" -n default exec -i deploy/ccs-postgres -- \
+  psql -U cloud -d cloud_agent -v ON_ERROR_STOP=1 < "$MAN/0004_workspaces.sql"
+"${KC[@]}" -n default exec -i deploy/ccs-postgres -- \
+  psql -U cloud -d cloud_agent -v ON_ERROR_STOP=1 < "$MAN/0002_seed.sql"
 
 echo "==> sandbox template + warm pool"
 "${KC[@]}" apply -f "$WORK/sandbox-template.yaml" -f "$MAN/warmpool.yaml" >/dev/null

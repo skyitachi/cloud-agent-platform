@@ -1,5 +1,17 @@
-# Demo-only in-cluster PostgreSQL for the real-LLM smoke.
-# Production should use a managed database / PVC and proper credentials.
+# Local/dev in-cluster PostgreSQL. The data directory is backed by a PVC so
+# sessions and workspace version pointers survive Pod and cluster restarts.
+# Production should use a managed database and proper credentials.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: ccs-postgres-data
+  namespace: default
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 5Gi
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -46,7 +58,8 @@ spec:
               readOnly: true
       volumes:
         - name: data
-          emptyDir: {}
+          persistentVolumeClaim:
+            claimName: ccs-postgres-data
         - name: init
           configMap:
             name: ccs-postgres-init

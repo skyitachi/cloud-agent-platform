@@ -270,3 +270,72 @@ func (p *Postgres) CreateChannelBinding(ctx context.Context, b contracts.Channel
 		b.TenantID, b.Provider, b.ChannelID, b.ThreadID, b.SessionID)
 	return err
 }
+
+func (p *Postgres) SetChannelBinding(ctx context.Context, b contracts.ChannelBinding) error {
+	_, err := p.pool.Exec(ctx, `
+		INSERT INTO channel_bindings (tenant_id, provider, channel_id, thread_id, session_id)
+		VALUES ($1,$2,$3,$4,$5)
+		ON CONFLICT (provider, channel_id, thread_id) DO UPDATE SET
+			tenant_id=EXCLUDED.tenant_id, session_id=EXCLUDED.session_id`,
+		b.TenantID, b.Provider, b.ChannelID, b.ThreadID, b.SessionID)
+	return err
+}
+
+func (p *Postgres) CreateWorkspaceBindingCode(ctx context.Context, code, tenantID, workspaceID, userID, provider string, expiresAt time.Time) error {
+	_, err := p.pool.Exec(ctx, `
+		INSERT INTO workspace_binding_codes (code, tenant_id, workspace_id, user_id, provider, expires_at)
+		VALUES ($1,$2,$3,$4,$5,$6)`,
+		code, tenantID, workspaceID, userID, provider, expiresAt)
+	return err
+}
+
+func (p *Postgres) ConsumeWorkspaceBindingCode(ctx context.Context, code, provider string) (contracts.WorkspaceBindingCode, error) {
+	var b contracts.WorkspaceBindingCode
+	err := p.pool.QueryRow(ctx, `
+		UPDATE workspace_binding_codes
+		SET used_at = now()
+		WHERE code=$1 AND provider=$2 AND used_at IS NULL AND expires_at > now()
+		RETURNING code, tenant_id, workspace_id, user_id, provider, expires_at, used_at`,
+		code, provider,
+	).Scan(&b.Code, &b.TenantID, &b.WorkspaceID, &b.UserID, &b.Provider, &b.ExpiresAt, &b.UsedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return b, store.ErrNotFound
+	}
+	return b, err
+}
+
+func (p *Postgres) GetChannelWorkspaceBinding(ctx context.Context, provider, channelID, threadID string) (contracts.ChannelWorkspaceBinding, error) {
+	var b contracts.ChannelWorkspaceBinding
+	err := p.pool.QueryRow(ctx, `
+		SELECT tenant_id, provider, channel_id, thread_id, workspace_id, bound_by, updated_at
+		FROM channel_workspace_bindings
+		WHERE provider=$1 AND channel_id=$2 AND thread_id=$3`,
+		provider, channelID, threadID,
+	).Scan(&b.TenantID, &b.Provider, &b.ChannelID, &b.ThreadID, &b.WorkspaceID, &b.BoundBy, &b.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return b, store.ErrNotFound
+	}
+	return b, err
+}
+
+func (p *Postgres) SetChannelWorkspaceBinding(ctx context.Context, b contracts.ChannelWorkspaceBinding) error {
+	_, err := p.pool.Exec(ctx, `
+		INSERT INTO channel_workspace_bindings
+			(tenant_id, provider, channel_id, thread_id, workspace_id, bound_by, updated_at)
+		VALUES ($1,$2,$3,$4,$5,$6,now())
+		ON CONFLICT (provider, channel_id, thread_id) DO UPDATE SET
+			tenant_id=EXCLUDED.tenant_id,
+			workspace_id=EXCLUDED.workspace_id,
+			bound_by=EXCLUDED.bound_by,
+			updated_at=now()`,
+		b.TenantID, b.Provider, b.ChannelID, b.ThreadID, b.WorkspaceID, b.BoundBy)
+	return err
+}
+
+func (p *Postgres) DeleteChannelWorkspaceBinding(ctx context.Context, provider, channelID, threadID string) error {
+	_, err := p.pool.Exec(ctx, `
+		DELETE FROM channel_workspace_bindings
+		WHERE provider=$1 AND channel_id=$2 AND thread_id=$3`,
+		provider, channelID, threadID)
+	return err
+}

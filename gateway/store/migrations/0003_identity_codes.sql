@@ -4,7 +4,7 @@
 
 BEGIN;
 
-CREATE TABLE identity_binding_codes (
+CREATE TABLE IF NOT EXISTS identity_binding_codes (
     code        text PRIMARY KEY,
     tenant_id   text NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
     user_id     text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -14,6 +14,6 @@ CREATE TABLE identity_binding_codes (
     created_at  timestamptz NOT NULL DEFAULT now()
 );
 
-CREATE INDEX identity_binding_codes_expiry_idx ON identity_binding_codes (expires_at);
+CREATE INDEX IF NOT EXISTS identity_binding_codes_expiry_idx ON identity_binding_codes (expires_at);
 
 COMMIT;

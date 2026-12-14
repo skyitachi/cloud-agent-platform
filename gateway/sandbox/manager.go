@@ -4,12 +4,16 @@
 package sandboxmanager
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"os"
+	"sort"
 	"strings"
 	"time"
 
@@ -20,6 +24,7 @@ import (
 	"gateway/llmproxy"
 	"gateway/snapshot"
 	"gateway/store"
+	"gateway/workspace"
 )
 
 type Config struct {
@@ -35,9 +40,19 @@ type Config struct {
 	Issuer      *llmproxy.Issuer
 	LLMTokenTTL time.Duration
 
-	// Snapshots is the object store for /workspace and /agent-home tarballs.
-	// Nil disables persistence (A8 behavior).
+	// Snapshots is the object store for session checkpoint tarballs and
+	// legacy per-session workspace snapshots.
 	Snapshots snapshot.Store
+
+	// Workspaces is the newer content-addressed workspace store.
+	Workspaces workspace.Store
+
+	// WorkspaceURL is the gateway base URL reachable from inside the sandbox
+	// runtime (for manifest/blob sync).
+	WorkspaceURL string
+
+	// HolderID identifies this gateway process in workspace leases.
+	HolderID string
 
 	// Model is sent to the runtime; empty uses the harness default.
 	Model string
@@ -83,6 +98,53 @@ func (m *Manager) runTurn(tenantID, sessionID, turnID string) {
 		log.Printf("[sandbox] turn %s mark running: %v", turnID, err)
 	}
 
+	sess, err := m.store.GetSession(ctx, tenantID, sessionID)
+	if err != nil {
+		m.fail(tenantID, sessionID, turnID, "get session: "+err.Error())
+		return
+	}
+	workspaceID := sess.WorkspaceID
+	if workspaceID == "" {
+		ws, err := m.store.EnsureDefaultWorkspace(ctx, tenantID, sess.OwnerID)
+		if err != nil {
+			m.fail(tenantID, sessionID, turnID, "ensure default workspace: "+err.Error())
+			return
+		}
+		workspaceID = ws.ID
+		if err := m.store.SetSessionWorkspace(ctx, tenantID, sessionID, workspaceID); err != nil {
+			m.fail(tenantID, sessionID, turnID, "bind session workspace: "+err.Error())
+			return
+		}
+	}
+
+	lease, err := m.store.AcquireWorkspaceLease(ctx, contracts.WorkspaceLease{
+		WorkspaceID: workspaceID,
+		TenantID:    tenantID,
+		HolderID:    m.cfg.HolderID,
+		SessionID:   sessionID,
+		TurnID:      turnID,
+		ExpiresAt:   time.Now().UTC().Add(m.cfg.TurnTimeout + 2*time.Minute),
+	})
+	if errors.Is(err, store.ErrConflict) {
+		m.fail(tenantID, sessionID, turnID, "workspace is busy with another turn")
+		return
+	}
+	if err != nil {
+		m.fail(tenantID, sessionID, turnID, "acquire workspace lease: "+err.Error())
+		return
+	}
+	defer func() {
+		rctx, rcancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer rcancel()
+		_ = m.store.ReleaseWorkspaceLease(rctx, workspaceID, lease.FencingToken)
+	}()
+
+	expectedWS, expectedCP, err := m.restore(ctx, sess, workspaceID, turnID)
+	if err != nil {
+		m.fail(tenantID, sessionID, turnID, "restore snapshot: "+err.Error())
+		return
+	}
+
 	sb, err := m.client.CreateSandbox(ctx, m.cfg.Pool, m.cfg.Namespace,
 		agentsandbox.WithShutdownAfter(m.cfg.ClaimTTL))
 	if err != nil {
@@ -90,10 +152,11 @@ func (m *Manager) runTurn(tenantID, sessionID, turnID string) {
 		return
 	}
 	defer m.release(sb)
-	log.Printf("[sandbox] turn %s claimed sandbox=%s pod=%s", turnID, sb.SandboxName(), sb.PodName())
+	log.Printf("[sandbox] turn %s claimed sandbox=%s pod=%s workspace=%s", turnID, sb.SandboxName(), sb.PodName(), workspaceID)
 
-	expectedWS, expectedCP, err := m.restore(ctx, sb, tenantID, sessionID)
-	if err != nil {
+	// Claiming comes after restore in the legacy flow because restore needed a
+	// sandbox handle; hydrate now happens right after the claim.
+	if err := m.hydrate(ctx, sb, sess, workspaceID, turnID); err != nil {
 		m.fail(tenantID, sessionID, turnID, "restore snapshot: "+err.Error())
 		return
 	}
@@ -132,13 +195,20 @@ func (m *Manager) runTurn(tenantID, sessionID, turnID string) {
 		return
 	}
 
-	if m.cfg.Snapshots == nil {
+	if m.cfg.Workspaces == nil && m.cfg.Snapshots == nil {
 		now := time.Now().UTC()
 		_ = m.store.UpdateTurnStatus(ctx, tenantID, turnID, contracts.TurnDone, &now)
 		return
 	}
-	if err := m.snapshotAndCommit(ctx, sb, tenantID, sessionID, turnID,
-		outcome.assistantMessageID, expectedWS, expectedCP); err != nil {
+	if m.cfg.Workspaces == nil {
+		if err := m.snapshotAndCommit(ctx, sb, tenantID, sessionID, turnID,
+			outcome.assistantMessageID, expectedWS, expectedCP); err != nil {
+			m.fail(tenantID, sessionID, turnID, "snapshot: "+err.Error())
+		}
+		return
+	}
+	if err := m.workspaceCommit(ctx, sb, sess, workspaceID, turnID,
+		outcome.assistantMessageID, expectedWS, expectedCP, lease.FencingToken); err != nil {
 		m.fail(tenantID, sessionID, turnID, "snapshot: "+err.Error())
 	}
 }
@@ -184,61 +254,403 @@ func (m *Manager) turnRequest(ctx context.Context, tenantID, sessionID, turnID s
 	return req, nil
 }
 
-// restore writes the latest workspace/checkpoint tarballs into the Pod and
-// extracts them. It returns the versions the commit must advance from.
-func (m *Manager) restore(ctx context.Context, sb *agentsandbox.Sandbox, tenantID, sessionID string) (int64, int64, error) {
-	ver, err := m.store.GetSessionVersion(ctx, tenantID, sessionID)
-	if errors.Is(err, store.ErrNotFound) {
+// restore computes the versions this turn must advance from. Actual file
+// hydration happens after the Pod is claimed (hydrate).
+func (m *Manager) restore(ctx context.Context, sess contracts.Session, workspaceID, turnID string) (int64, int64, error) {
+	var expectedCP int64
+	ver, err := m.store.GetSessionVersion(ctx, sess.TenantID, sess.ID)
+	if err == nil {
+		expectedCP = ver.CheckpointVersion
+	} else if !errors.Is(err, store.ErrNotFound) {
+		return 0, 0, err
+	}
+	if m.cfg.Workspaces == nil {
+		if err == nil {
+			return ver.WorkspaceVersion, expectedCP, nil
+		}
 		return 0, 0, nil
 	}
+	ws, err := m.store.GetWorkspace(ctx, sess.TenantID, workspaceID)
 	if err != nil {
 		return 0, 0, err
 	}
-	if m.cfg.Snapshots == nil {
-		return ver.WorkspaceVersion, ver.CheckpointVersion, nil
+	return ws.CurrentVersion, expectedCP, nil
+}
+
+func (m *Manager) hydrate(ctx context.Context, sb *agentsandbox.Sandbox, sess contracts.Session, workspaceID, turnID string) error {
+	if m.cfg.Snapshots == nil && m.cfg.Workspaces == nil {
+		return nil
+	}
+	// Session checkpoint (/agent-home): still the legacy per-session tarball.
+	if m.cfg.Snapshots != nil {
+		ver, err := m.store.GetSessionVersion(ctx, sess.TenantID, sess.ID)
+		if err == nil && ver.CheckpointSnapshotID != "" {
+			s, err := m.store.GetSnapshot(ctx, sess.TenantID, ver.CheckpointSnapshotID)
+			if err != nil {
+				return err
+			}
+			data, err := m.cfg.Snapshots.Get(ctx, s.S3URI)
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					log.Printf("[sandbox] session %s: checkpoint object %s missing, restoring empty /agent-home",
+						sess.ID, s.S3URI)
+				} else {
+					return err
+				}
+			} else if err := sb.Write(ctx, ".ccs-home.tgz", data, agentsandbox.WithTimeout(2*time.Minute)); err != nil {
+				return err
+			}
+		}
 	}
 
-	restoreFile := func(snapshotID, target string) error {
-		if snapshotID == "" {
-			return nil
-		}
-		s, err := m.store.GetSnapshot(ctx, tenantID, snapshotID)
-		if err != nil {
+	// Workspace: CAS manifest + blob hydrate via the runtime.
+	ws, err := m.store.GetWorkspace(ctx, sess.TenantID, workspaceID)
+	if err != nil {
+		return err
+	}
+	if m.cfg.Workspaces != nil && ws.CurrentSnapshotID != "" {
+		if err := m.hydrateWorkspaceCAS(ctx, sb, sess, workspaceID, turnID); err != nil {
 			return err
 		}
-		data, err := m.cfg.Snapshots.Get(ctx, s.S3URI)
-		if err != nil {
-			// Losing a snapshot object (e.g. a gateway pod restart on
-			// non-persistent storage) must not brick the session forever:
-			// start from an empty workspace/checkpoint and re-snapshot at
-			// the end of this turn.
-			if errors.Is(err, os.ErrNotExist) {
-				log.Printf("[sandbox] session %s: snapshot object %s missing, restoring empty %s",
-					sessionID, s.S3URI, target)
-				return nil
+	} else if m.cfg.Snapshots != nil {
+		// Legacy pre-workspace-entity workspace snapshot.
+		if ver, err := m.store.GetSessionVersion(ctx, sess.TenantID, sess.ID); err == nil && ver.WorkspaceSnapshotID != "" {
+			s, err := m.store.GetSnapshot(ctx, sess.TenantID, ver.WorkspaceSnapshotID)
+			if err != nil {
+				return err
 			}
-			return err
+			data, err := m.cfg.Snapshots.Get(ctx, s.S3URI)
+			if err != nil {
+				if !errors.Is(err, os.ErrNotExist) {
+					return err
+				}
+				log.Printf("[sandbox] session %s: legacy workspace object %s missing, restoring empty",
+					sess.ID, s.S3URI)
+			} else if err := sb.Write(ctx, ".ccs-ws.tgz", data, agentsandbox.WithTimeout(2*time.Minute)); err != nil {
+				return err
+			}
 		}
-		return sb.Write(ctx, target, data, agentsandbox.WithTimeout(2*time.Minute))
-	}
-	if err := restoreFile(ver.WorkspaceSnapshotID, ".ccs-ws.tgz"); err != nil {
-		return 0, 0, fmt.Errorf("restore workspace object: %w", err)
-	}
-	if err := restoreFile(ver.CheckpointSnapshotID, ".ccs-home.tgz"); err != nil {
-		return 0, 0, fmt.Errorf("restore checkpoint object: %w", err)
 	}
 
 	_, err = sb.Run(ctx, `mkdir -p /workspace /agent-home
 if [ -f /workspace/.ccs-ws.tgz ]; then tar -xzf /workspace/.ccs-ws.tgz -C /workspace; fi
 if [ -f /workspace/.ccs-home.tgz ]; then tar -xzf /workspace/.ccs-home.tgz -C /agent-home; fi
-rm -f /workspace/.ccs-ws.tgz /workspace/.ccs-home.tgz
+rm -f /workspace/.ccs-ws.tgz /workspace/.ccs-home.tgz /workspace/.ccs-hydrate.json
 true`, agentsandbox.WithTimeout(2*time.Minute))
 	if err != nil {
-		return 0, 0, fmt.Errorf("extract snapshots: %w", err)
+		return fmt.Errorf("extract snapshots: %w", err)
 	}
-	return ver.WorkspaceVersion, ver.CheckpointVersion, nil
+	return nil
 }
 
+func (m *Manager) syncToken(sess contracts.Session, turnID string) (string, error) {
+	if m.cfg.Issuer == nil {
+		return "", errors.New("workspace sync issuer not configured")
+	}
+	ttl := m.cfg.TurnTimeout + 5*time.Minute
+	return m.cfg.Issuer.Issue(llmproxy.Claims{
+		TenantID: sess.TenantID, SessionID: sess.ID, TurnID: turnID,
+	}, ttl)
+}
+
+func (m *Manager) hydrateWorkspaceCAS(ctx context.Context, sb *agentsandbox.Sandbox, sess contracts.Session, workspaceID, turnID string) error {
+	if m.cfg.WorkspaceURL == "" {
+		return errors.New("workspace sync URL not configured")
+	}
+	token, err := m.syncToken(sess, turnID)
+	if err != nil {
+		return err
+	}
+	payload, _ := json.Marshal(workspace.SyncRequest{
+		Workspace: "/workspace", BaseURL: strings.TrimRight(m.cfg.WorkspaceURL, "/"),
+		Token: token, WorkspaceID: workspaceID,
+	})
+	if err := sb.Write(ctx, ".ccs-hydrate.json", payload, agentsandbox.WithTimeout(30*time.Second)); err != nil {
+		return err
+	}
+	res, err := sb.Run(ctx, `curl -sS -N -X POST http://127.0.0.1:8888/v1/workspace/hydrate -H 'Content-Type: application/json' --data-binary @/workspace/.ccs-hydrate.json`,
+		agentsandbox.WithTimeout(m.cfg.TurnTimeout))
+	if err != nil {
+		return fmt.Errorf("hydrate workspace: %w", err)
+	}
+	if res.ExitCode != 0 {
+		return fmt.Errorf("hydrate workspace exit %d: %s", res.ExitCode, truncate(res.Stderr, 500))
+	}
+	var out workspace.HydrateResponse
+	if err := json.Unmarshal([]byte(strings.TrimSpace(res.Stdout)), &out); err != nil {
+		return fmt.Errorf("hydrate workspace response: %w (%s)", err, truncate(res.Stdout, 200))
+	}
+	if !out.OK {
+		return fmt.Errorf("hydrate workspace: %s", nonEmpty(out.Error, "failed"))
+	}
+	log.Printf("[sandbox] workspace %s hydrated %d entries (%d bytes)", workspaceID, out.Entries, out.Bytes)
+	return nil
+}
+
+func (m *Manager) dehydrateWorkspaceCAS(ctx context.Context, sb *agentsandbox.Sandbox, sess contracts.Session, workspaceID, turnID string) (workspace.DehydrateResponse, error) {
+	var out workspace.DehydrateResponse
+	if m.cfg.WorkspaceURL == "" {
+		return out, errors.New("workspace sync URL not configured")
+	}
+	token, err := m.syncToken(sess, turnID)
+	if err != nil {
+		return out, err
+	}
+	payload, _ := json.Marshal(workspace.SyncRequest{
+		Workspace: "/workspace", BaseURL: strings.TrimRight(m.cfg.WorkspaceURL, "/"),
+		Token: token, WorkspaceID: workspaceID,
+	})
+	if err := sb.Write(ctx, ".ccs-dehydrate.json", payload, agentsandbox.WithTimeout(30*time.Second)); err != nil {
+		return out, err
+	}
+	res, err := sb.Run(ctx, `curl -sS -N -X POST http://127.0.0.1:8888/v1/workspace/dehydrate -H 'Content-Type: application/json' --data-binary @/workspace/.ccs-dehydrate.json`,
+		agentsandbox.WithTimeout(m.cfg.TurnTimeout))
+	if err != nil {
+		return out, fmt.Errorf("dehydrate workspace: %w", err)
+	}
+	if res.ExitCode != 0 {
+		return out, fmt.Errorf("dehydrate workspace exit %d: %s", res.ExitCode, truncate(res.Stderr, 500))
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(res.Stdout)), &out); err != nil {
+		return out, fmt.Errorf("dehydrate workspace response: %w (%s)", err, truncate(res.Stdout, 200))
+	}
+	if !out.OK {
+		return out, fmt.Errorf("dehydrate workspace: %s", nonEmpty(out.Error, "failed"))
+	}
+	return out, nil
+}
+
+// workspaceCommit dehydrates the workspace to CAS, materializes the session
+// transcript inside the workspace projection, snapshots /agent-home, and
+// advances the workspace + session versions in one PG transaction.
+func (m *Manager) workspaceCommit(ctx context.Context, sb *agentsandbox.Sandbox, sess contracts.Session, workspaceID, turnID, assistantMessageID string, expectedWS, expectedCP, fencingToken int64) error {
+	dehy, err := m.dehydrateWorkspaceCAS(ctx, sb, sess, workspaceID, turnID)
+	if err != nil {
+		return err
+	}
+
+	ws, err := m.store.GetWorkspace(ctx, sess.TenantID, workspaceID)
+	if err != nil {
+		return err
+	}
+	baseEntries := make([]workspace.Entry, 0)
+	if ws.CurrentSnapshotID != "" {
+		snap, err := m.store.GetWorkspaceSnapshot(ctx, sess.TenantID, ws.CurrentSnapshotID)
+		if err == nil {
+			if baseM, err := m.cfg.Workspaces.GetManifest(ctx, snap.ManifestURI); err == nil {
+				baseEntries = baseM.Entries
+			}
+		}
+	}
+
+	entryMap := map[string]workspace.Entry{}
+	for _, e := range baseEntries {
+		if e.Path == ".workspace" || strings.HasPrefix(e.Path, ".workspace/") {
+			entryMap[e.Path] = e
+		}
+	}
+	for _, e := range dehy.Entries {
+		entryMap[e.Path] = e
+	}
+
+	// Materialize canonical transcript projection into the workspace.
+	transcriptEntries, err := m.writeTranscript(ctx, sess, workspaceID, entryMap)
+	if err != nil {
+		return fmt.Errorf("transcript: %w", err)
+	}
+	_ = transcriptEntries
+
+	entries := make([]workspace.Entry, 0, len(entryMap))
+	for _, e := range entryMap {
+		entries = append(entries, e)
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Path < entries[j].Path })
+
+	var sizeBytes int64
+	fileCount := 0
+	for _, e := range entries {
+		if e.Type == "file" {
+			sizeBytes += e.Size
+			fileCount++
+		}
+	}
+	if ws.QuotaBytes > 0 && sizeBytes > ws.QuotaBytes {
+		return fmt.Errorf("workspace quota exceeded: %d > %d bytes", sizeBytes, ws.QuotaBytes)
+	}
+
+	nextVersion := expectedWS + 1
+	manifestURI, err := m.cfg.Workspaces.PutManifest(ctx, sess.TenantID, workspaceID, nextVersion, workspace.Manifest{
+		Version: nextVersion, WorkspaceID: workspaceID, Entries: entries, UpdatedAt: time.Now().UTC(),
+	})
+	if err != nil {
+		return fmt.Errorf("store manifest: %w", err)
+	}
+
+	// Session checkpoint (/agent-home) stays a per-session tarball.
+	var checkpoint *store.Snapshot
+	if m.cfg.Snapshots != nil {
+		if _, err := sb.Run(ctx, `tar -czf .ccs-home.tgz -C /agent-home .`, agentsandbox.WithTimeout(2*time.Minute)); err != nil {
+			return fmt.Errorf("tar checkpoint: %w", err)
+		}
+		home, err := sb.Read(ctx, ".ccs-home.tgz", agentsandbox.WithTimeout(2*time.Minute))
+		if err != nil {
+			return fmt.Errorf("read checkpoint: %w", err)
+		}
+		_, _ = sb.Run(ctx, `rm -f /workspace/.ccs-home.tgz`, agentsandbox.WithTimeout(30*time.Second))
+		stamp := time.Now().UTC().Format("20060102T150405.000000000Z")
+		homeURI, err := m.cfg.Snapshots.Put(ctx,
+			fmt.Sprintf("sessions/%s/checkpoints/%s/%s.tgz", sess.ID, m.cfg.Harness, stamp), home)
+		if err != nil {
+			return fmt.Errorf("store checkpoint: %w", err)
+		}
+		checkpoint = &store.Snapshot{
+			TenantID: sess.TenantID, SessionID: sess.ID, Kind: "checkpoint",
+			HarnessType: m.cfg.Harness, S3URI: homeURI,
+		}
+	}
+
+	now := time.Now().UTC()
+	return m.store.CommitTurn(ctx, store.TurnCommit{
+		TenantID:                  sess.TenantID,
+		SessionID:                 sess.ID,
+		TurnID:                    turnID,
+		Status:                    contracts.TurnDone,
+		FinishedAt:                &now,
+		CheckpointSnapshot:        checkpoint,
+		HeadMessageID:             assistantMessageID,
+		ExpectedCheckpointVersion: expectedCP,
+		WorkspaceID:               workspaceID,
+		ExpectedWorkspaceVersion:  expectedWS,
+		WorkspaceManifestURI:      manifestURI,
+		WorkspaceSizeBytes:        sizeBytes,
+		WorkspaceFileCount:        fileCount,
+		WorkspaceFencingToken:     fencingToken,
+	})
+}
+
+type transcriptMessage struct {
+	Type      string           `json:"type"`
+	ID        string           `json:"id,omitempty"`
+	SessionID string           `json:"session_id"`
+	TurnID    string           `json:"turn_id,omitempty"`
+	Seq       int64            `json:"seq,omitempty"`
+	Kind      string           `json:"kind,omitempty"`
+	Role      string           `json:"role,omitempty"`
+	Parts     []contracts.Part `json:"parts,omitempty"`
+	Data      json.RawMessage  `json:"data,omitempty"`
+	At        time.Time        `json:"at"`
+}
+
+func (m *Manager) writeTranscript(ctx context.Context, sess contracts.Session, workspaceID string, entryMap map[string]workspace.Entry) ([]workspace.Entry, error) {
+	msgs, err := m.store.ListMessages(ctx, sess.TenantID, sess.ID, 100000)
+	if err != nil {
+		return nil, err
+	}
+	events, err := m.store.ListEvents(ctx, sess.TenantID, sess.ID, 0, 100000)
+	if err != nil {
+		return nil, err
+	}
+	type line struct {
+		at  time.Time
+		raw []byte
+		md  string
+	}
+	var lines []line
+	for _, msg := range msgs {
+		at := msg.CreatedAt
+		rec := transcriptMessage{
+			Type: "message", ID: msg.ID, SessionID: msg.SessionID, TurnID: msg.TurnID,
+			Role: string(msg.Role), Parts: msg.Parts, At: at,
+		}
+		raw, _ := json.Marshal(rec)
+		var text strings.Builder
+		for _, p := range msg.Parts {
+			switch p.Type {
+			case contracts.PartText:
+				text.WriteString(p.Text)
+			case contracts.PartReasoning:
+				text.WriteString("[reasoning] " + p.Text)
+			case contracts.PartToolCall:
+				fmt.Fprintf(&text, "[tool_call] %s %s", p.Name, string(p.Args))
+			case contracts.PartToolResult:
+				fmt.Fprintf(&text, "[tool_result] %s", p.Output)
+			}
+			if p.Type == contracts.PartText {
+				text.WriteString("\n")
+			}
+		}
+		md := fmt.Sprintf("## %s · %s\n\n%s\n\n", msg.Role, at.Format(time.RFC3339), strings.TrimSpace(text.String()))
+		lines = append(lines, line{at: at, raw: raw, md: md})
+	}
+	for _, ev := range events {
+		rec := transcriptMessage{
+			Type: "event", SessionID: ev.SessionID, TurnID: ev.TurnID, Seq: ev.Seq,
+			Kind: ev.Kind, Data: ev.Data, At: ev.At,
+		}
+		raw, _ := json.Marshal(rec)
+		lines = append(lines, line{at: ev.At, raw: raw})
+	}
+	sort.SliceStable(lines, func(i, j int) bool { return lines[i].at.Before(lines[j].at) })
+
+	var jsonl bytes.Buffer
+	var md bytes.Buffer
+	fmt.Fprintf(&md, "# Transcript · session %s\n\n", sess.ID)
+	for _, l := range lines {
+		jsonl.Write(l.raw)
+		jsonl.WriteByte('\n')
+		md.WriteString(l.md)
+	}
+
+	dir := ".workspace/sessions/" + sess.ID
+	files := []struct {
+		path string
+		data []byte
+		mime string
+	}{
+		{dir + "/transcript.jsonl", jsonl.Bytes(), "application/x-ndjson"},
+		{dir + "/transcript.md", md.Bytes(), "text/markdown"},
+	}
+	meta, _ := json.MarshalIndent(map[string]any{
+		"workspace_id": workspaceID, "session_id": sess.ID,
+		"updated_at": time.Now().UTC().Format(time.RFC3339),
+	}, "", "  ")
+	files = append(files, struct {
+		path string
+		data []byte
+		mime string
+	}{".workspace/meta.json", meta, "application/json"})
+
+	out := make([]workspace.Entry, 0, len(files)+2)
+	// Keep directory entries for the projection tree.
+	for _, d := range []string{".workspace", ".workspace/sessions", dir} {
+		entryMap[d] = workspace.Entry{Path: d, Type: "dir", Mode: 0o555}
+		out = append(out, entryMap[d])
+	}
+	for _, f := range files {
+		sum := sha256.Sum256(f.data)
+		sha := hex.EncodeToString(sum[:])
+		if err := m.cfg.Workspaces.PutBlob(ctx, sess.TenantID, sha, bytes.NewReader(f.data)); err != nil {
+			return nil, err
+		}
+		e := workspace.Entry{
+			Path: f.path, Type: "file", Size: int64(len(f.data)),
+			Mode: 0o444, SHA256: sha,
+		}
+		entryMap[e.Path] = e
+		out = append(out, e)
+	}
+	return out, nil
+}
+
+func nonEmpty(s, fallback string) string {
+	if strings.TrimSpace(s) == "" {
+		return fallback
+	}
+	return s
+}
+
+// snapshotAndCommit is the legacy pre-workspace path (used only when
+// Config.Workspaces is nil).
 func (m *Manager) snapshotAndCommit(ctx context.Context, sb *agentsandbox.Sandbox, tenantID, sessionID, turnID, assistantMessageID string, expectedWS, expectedCP int64) error {
 	if _, err := sb.Run(ctx, `tar -czf .ccs-ws.tgz --exclude=.ccs-ws.tgz --exclude=.ccs-home.tgz --exclude=.ccs-turn.json -C /workspace .
 tar -czf .ccs-home.tgz -C /agent-home .`, agentsandbox.WithTimeout(2*time.Minute)); err != nil {

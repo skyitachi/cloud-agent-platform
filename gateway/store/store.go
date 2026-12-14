@@ -57,7 +57,7 @@ type Lease struct {
 }
 
 // TurnCommit is the single transaction that makes a turn durable: messages,
-// events, both snapshots, and the session version pointer advance together.
+// events, snapshots, and version pointers advance together.
 type TurnCommit struct {
 	TenantID   string
 	SessionID  string
@@ -68,12 +68,23 @@ type TurnCommit struct {
 	Messages []contracts.Message
 	Events   []contracts.Event
 
-	WorkspaceSnapshot  *Snapshot
+	// Legacy session-scoped workspace snapshot (pre-workspace-entity data).
+	WorkspaceSnapshot *Snapshot
+	// CheckpointSnapshot is /agent-home, still session-scoped.
 	CheckpointSnapshot *Snapshot
 	HeadMessageID      string
 
 	ExpectedWorkspaceVersion  int64
 	ExpectedCheckpointVersion int64
+
+	// New workspace-entity commit path. When WorkspaceID is set, the
+	// transaction advances workspaces.current_version atomically instead of
+	// the legacy session_versions.workspace_* pointer.
+	WorkspaceID           string
+	WorkspaceManifestURI  string
+	WorkspaceSizeBytes    int64
+	WorkspaceFileCount    int
+	WorkspaceFencingToken int64
 }
 
 // Store is the persistence contract used by the control plane.
@@ -109,6 +120,29 @@ type Store interface {
 	GetLease(ctx context.Context, sessionID string) (Lease, error)
 	DeleteLease(ctx context.Context, sessionID string) error
 	ListExpiredLeases(ctx context.Context, now time.Time) ([]Lease, error)
+
+	// Workspaces and persistent workspace snapshots.
+	CreateWorkspace(ctx context.Context, w contracts.Workspace) error
+	GetWorkspace(ctx context.Context, tenantID, workspaceID string) (contracts.Workspace, error)
+	GetWorkspaceBySlug(ctx context.Context, tenantID, slug string) (contracts.Workspace, error)
+	ListWorkspaces(ctx context.Context, tenantID string) ([]contracts.Workspace, error)
+	UpdateWorkspaceName(ctx context.Context, tenantID, workspaceID, name string) error
+	DeleteWorkspace(ctx context.Context, tenantID, workspaceID string) error
+	EnsureDefaultWorkspace(ctx context.Context, tenantID, ownerID string) (contracts.Workspace, error)
+	SetSessionWorkspace(ctx context.Context, tenantID, sessionID, workspaceID string) error
+
+	GetWorkspaceSnapshot(ctx context.Context, tenantID, snapshotID string) (contracts.WorkspaceSnapshot, error)
+	ListWorkspaceSnapshots(ctx context.Context, tenantID, workspaceID string, limit int) ([]contracts.WorkspaceSnapshot, error)
+	CommitWorkspaceVersion(ctx context.Context, c contracts.WorkspaceVersionCommit) error
+
+	AcquireWorkspaceLease(ctx context.Context, l contracts.WorkspaceLease) (contracts.WorkspaceLease, error)
+	RenewWorkspaceLease(ctx context.Context, workspaceID string, fencingToken int64, expiresAt time.Time) error
+	ReleaseWorkspaceLease(ctx context.Context, workspaceID string, fencingToken int64) error
+	GetWorkspaceLease(ctx context.Context, workspaceID string) (contracts.WorkspaceLease, error)
+
+	// RecoverStaleState clears in-flight turn/lease state left behind by a
+	// previous gateway process (P0 single-replica deployments).
+	RecoverStaleState(ctx context.Context) (int, error)
 }
 
 func key(tenantID, sessionID string) string { return tenantID + "/" + sessionID }

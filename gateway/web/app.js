@@ -7,6 +7,9 @@ const state = {
   me: null,
   tenants: [],
   tenantId: null,
+  workspaces: [],
+  workspaceId: null,
+  workspaceFiles: [],
   agents: [],
   agentId: null,
   sessions: [],
@@ -34,6 +37,8 @@ const sendEl = $("send");
 const statusEl = $("status");
 const statusTextEl = $("status-text");
 const tenantSelect = $("tenant-select");
+const workspaceSelect = $("workspace-select");
+const workspaceModal = $("workspace-modal");
 const agentSelect = $("agent-select");
 const sessionListEl = $("session-list");
 const sessionCountEl = $("session-count");
@@ -121,6 +126,11 @@ function canManage() {
   return !!state.me && (state.me.role === "owner" || state.me.role === "admin");
 }
 
+function workspaceName(id) {
+  const w = state.workspaces.find((x) => x.workspace_id === (id || state.workspaceId));
+  return w ? w.name : "默认工作区";
+}
+
 function setStatus(text, kind = "") {
   statusTextEl.textContent = text;
   statusEl.className = "status" + (kind ? " " + kind : "");
@@ -184,8 +194,26 @@ async function loadAgents() {
   renderAgents();
 }
 
+async function loadWorkspaces() {
+  const data = await api("/api/v1/workspaces");
+  state.workspaces = data.workspaces || [];
+  const stored = localStorage.getItem("ccs_workspace_id");
+  const pick =
+    state.workspaces.find((w) => w.workspace_id === stored) ||
+    state.workspaces.find((w) => w.slug === "default") ||
+    state.workspaces[0] ||
+    null;
+  state.workspaceId = pick ? pick.workspace_id : null;
+  if (state.workspaceId) localStorage.setItem("ccs_workspace_id", state.workspaceId);
+  else localStorage.removeItem("ccs_workspace_id");
+  renderWorkspaces();
+}
+
 async function loadSessions() {
-  const data = await api("/api/v1/sessions");
+  const qs = state.workspaceId
+    ? "?workspace_id=" + encodeURIComponent(state.workspaceId)
+    : "";
+  const data = await api("/api/v1/sessions" + qs);
   state.sessions = data.sessions || [];
   if (state.sessionId && !state.sessions.some((s) => s.session_id === state.sessionId)) {
     state.sessionId = null;
@@ -222,6 +250,18 @@ function renderTenants() {
   }
   if (state.tenantId) tenantSelect.value = state.tenantId;
   tenantSelect.disabled = state.tenants.length === 0;
+}
+
+function renderWorkspaces() {
+  workspaceSelect.replaceChildren();
+  for (const w of state.workspaces) {
+    const opt = document.createElement("option");
+    opt.value = w.workspace_id;
+    opt.textContent = w.name + (w.slug && w.slug !== "default" ? " · " + w.slug : "");
+    workspaceSelect.appendChild(opt);
+  }
+  if (state.workspaceId) workspaceSelect.value = state.workspaceId;
+  workspaceSelect.disabled = state.workspaces.length === 0;
 }
 
 function renderAgents() {
@@ -520,13 +560,17 @@ async function send() {
       const title = makeTitle(text);
       const created = await api("/api/v1/sessions", {
         method: "POST",
-        body: JSON.stringify({ agent_id: state.agentId, title }),
+        body: JSON.stringify({
+          agent_id: state.agentId,
+          title,
+          workspace_id: state.workspaceId || undefined,
+        }),
       });
       state.sessionId = created.session_id;
       state.sessionTitle = title;
       localStorage.setItem("ccs_session_id", state.sessionId);
       sessionTitleEl.textContent = title;
-      sessionSubEl.textContent = agentName() + " · " + tenantName();
+      sessionSubEl.textContent = agentName() + " · " + workspaceName() + " · " + tenantName();
       await loadSessions();
       markActiveSession();
     }
@@ -561,7 +605,7 @@ async function selectSession(id, opts = {}) {
       state.agentId = session.agent_id;
       renderAgents();
     }
-    sessionSubEl.textContent = agentName(session.agent_id) + " · " + tenantName();
+    sessionSubEl.textContent = agentName(session.agent_id) + " · " + workspaceName(session.workspace_id) + " · " + tenantName();
     clearMessages();
     const messages = data.messages || [];
     for (const m of messages) {
@@ -597,7 +641,7 @@ function newChat(opts = {}) {
   clearMessages();
   sessionTitleEl.textContent = "新对话";
   sessionSubEl.textContent = state.tenantId
-    ? agentName() + " · " + tenantName()
+    ? agentName() + " · " + workspaceName() + " · " + tenantName()
     : "与你的 Agent 开始协作";
   markActiveSession();
   if (opts.focus !== false) inputEl.focus();
@@ -615,9 +659,11 @@ async function switchTenant(id) {
   localStorage.removeItem("ccs_session_id");
   clearMessages();
   sessionTitleEl.textContent = "新对话";
+  state.workspaceId = null;
   try {
     await loadMe();
     await loadAgents();
+    await loadWorkspaces();
     await loadSessions();
     newChat({ focus: false });
     setStatus("就绪", "ok");
@@ -631,8 +677,226 @@ async function switchTenant(id) {
 function switchAgent(id) {
   state.agentId = id;
   localStorage.setItem("ccs_agent_id", id);
-  sessionSubEl.textContent = agentName() + " · " + tenantName();
+  sessionSubEl.textContent = agentName() + " · " + workspaceName() + " · " + tenantName();
   if (state.sessionId) toast("Agent 选择将用于新会话");
+}
+
+async function switchWorkspace(id) {
+  if (!id || id === state.workspaceId) return;
+  state.workspaceId = id;
+  localStorage.setItem("ccs_workspace_id", id);
+  closeSource();
+  state.sessionId = null;
+  localStorage.removeItem("ccs_session_id");
+  clearMessages();
+  try {
+    await loadSessions();
+    newChat({ focus: false });
+    if (!workspaceModal.hidden) {
+      openWorkspaceModal();
+    }
+    toast("已切换到工作区 " + workspaceName());
+  } catch (err) {
+    toast("切换工作区失败：" + err.message);
+  }
+  closeSidebar();
+}
+
+async function createWorkspace() {
+  const name = (prompt("新工作区名称") || "").trim();
+  if (!name) return;
+  try {
+    const data = await api("/api/v1/workspaces", {
+      method: "POST",
+      body: JSON.stringify({ name }),
+    });
+    await loadWorkspaces();
+    const id = data.workspace?.workspace_id;
+    if (id) {
+      state.workspaceId = id;
+      localStorage.setItem("ccs_workspace_id", id);
+      renderWorkspaces();
+      closeSource();
+      state.sessionId = null;
+      localStorage.removeItem("ccs_session_id");
+      clearMessages();
+      await loadSessions();
+      newChat({ focus: false });
+      toast("已创建并切换到工作区 " + name);
+    }
+  } catch (err) {
+    toast("创建工作区失败：" + err.message);
+  }
+}
+
+function fileURL(rel) {
+  const encoded = String(rel)
+    .split("/")
+    .map(encodeURIComponent)
+    .join("/");
+  let url =
+    "/api/v1/workspaces/" +
+    encodeURIComponent(state.workspaceId) +
+    "/files/" +
+    encoded;
+  if (state.tenantId) url += "?tenant_id=" + encodeURIComponent(state.tenantId);
+  return url;
+}
+
+function formatBytes(n) {
+  const v = Number(n || 0);
+  if (v < 1024) return v + " B";
+  if (v < 1024 * 1024) return (v / 1024).toFixed(1) + " KB";
+  return (v / 1024 / 1024).toFixed(1) + " MB";
+}
+
+function isTextFile(name) {
+  return /\.(md|txt|json|jsonl|ya?ml|toml|csv|log|go|m?js|ts|py|sh|html|css|xml|ini|conf)$/i.test(name);
+}
+
+async function openWorkspaceModal() {
+  if (!state.workspaceId) {
+    toast("请先选择工作区");
+    return;
+  }
+  workspaceModal.hidden = false;
+  const ws = state.workspaces.find((w) => w.workspace_id === state.workspaceId);
+  $("ws-modal-title").textContent = "工作区文件";
+  $("ws-modal-sub").textContent =
+    (ws ? ws.name + " (" + ws.slug + ")" : "") +
+    (ws ? " · v" + ws.current_version : "");
+  $("ws-archive-link").href =
+    "/api/v1/workspaces/" +
+    encodeURIComponent(state.workspaceId) +
+    "/archive" +
+    (state.tenantId ? "?tenant_id=" + encodeURIComponent(state.tenantId) : "");
+  $("ws-feishu-code").hidden = true;
+  $("ws-preview").hidden = true;
+  await loadWorkspaceFiles();
+}
+
+function closeWorkspaceModal() {
+  workspaceModal.hidden = true;
+  $("ws-preview").hidden = true;
+}
+
+async function loadWorkspaceFiles() {
+  const listEl = $("ws-file-list");
+  listEl.replaceChildren();
+  try {
+    const data = await api(
+      "/api/v1/workspaces/" + encodeURIComponent(state.workspaceId) + "/files",
+    );
+    state.workspaceFiles = data.entries || [];
+    if (state.workspaceFiles.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "session-empty";
+      empty.textContent = "工作区还没有文件";
+      listEl.appendChild(empty);
+      return;
+    }
+    for (const e of state.workspaceFiles) {
+      const row = document.createElement("div");
+      row.className = "file-row";
+      const name = document.createElement("span");
+      name.className = "file-name";
+      name.textContent = e.type === "dir" ? e.path + "/" : e.path;
+      const meta = document.createElement("span");
+      meta.className = "file-meta muted";
+      meta.textContent = e.type === "file" ? formatBytes(e.size) : e.type;
+      row.append(name, meta);
+      if (e.type === "file") {
+        const actions = document.createElement("span");
+        actions.className = "file-actions";
+        if (isTextFile(e.path)) {
+          const view = document.createElement("button");
+          view.type = "button";
+          view.textContent = "查看";
+          view.addEventListener("click", () => previewWorkspaceFile(e.path));
+          actions.appendChild(view);
+        }
+        const dl = document.createElement("a");
+        dl.href = fileURL(e.path);
+        dl.textContent = "下载";
+        dl.setAttribute("download", e.path.split("/").pop());
+        actions.appendChild(dl);
+        row.appendChild(actions);
+      }
+      listEl.appendChild(row);
+    }
+  } catch (err) {
+    const errEl = document.createElement("div");
+    errEl.className = "session-empty";
+    errEl.textContent = "加载文件失败：" + err.message;
+    listEl.appendChild(errEl);
+  }
+}
+
+async function previewWorkspaceFile(rel) {
+  const preview = $("ws-preview");
+  preview.hidden = false;
+  preview.textContent = "加载中…";
+  try {
+    const headers = {};
+    if (state.tenantId) headers["X-Tenant-ID"] = state.tenantId;
+    const res = await fetch(fileURL(rel), { headers });
+    const text = await res.text();
+    if (!res.ok) throw new Error(text || "HTTP " + res.status);
+    preview.textContent = text.length > 200000 ? text.slice(0, 200000) + "\n…" : text;
+  } catch (err) {
+    preview.textContent = "预览失败：" + err.message;
+  }
+}
+
+async function uploadWorkspaceFile(event) {
+  const file = event.target.files && event.target.files[0];
+  if (!file || !state.workspaceId) return;
+  try {
+    const headers = { "Content-Type": "application/octet-stream" };
+    if (state.tenantId) headers["X-Tenant-ID"] = state.tenantId;
+    const res = await fetch(fileURL(file.name), {
+      method: "POST",
+      headers,
+      body: file,
+    });
+    const raw = await res.text();
+    if (!res.ok) {
+      let msg = raw || "HTTP " + res.status;
+      try {
+        msg = JSON.parse(raw).error || msg;
+      } catch {}
+      throw new Error(msg);
+    }
+    toast("已上传 " + file.name);
+    await loadWorkspaces();
+    await openWorkspaceModal();
+  } catch (err) {
+    toast("上传失败：" + err.message);
+  } finally {
+    event.target.value = "";
+  }
+}
+
+async function bindWorkspaceFeishu() {
+  if (!state.workspaceId) return;
+  try {
+    const data = await api(
+      "/api/v1/workspaces/" + encodeURIComponent(state.workspaceId) + "/feishu/code",
+      { method: "POST", body: "{}" },
+    );
+    const box = $("ws-feishu-code");
+    box.hidden = false;
+    box.innerHTML =
+      "<span>发送给飞书 Bot：</span><code>" + escapeHTML(data.code) + "</code>";
+    try {
+      await navigator.clipboard.writeText(data.code);
+      toast("工作区绑定码已复制");
+    } catch {
+      toast("工作区绑定码已生成");
+    }
+  } catch (err) {
+    toast("生成失败：" + err.message);
+  }
 }
 
 function openMembers() {
@@ -826,6 +1090,15 @@ function bind() {
   });
   $("new-chat").addEventListener("click", () => newChat());
   tenantSelect.addEventListener("change", () => switchTenant(tenantSelect.value));
+  workspaceSelect.addEventListener("change", () => switchWorkspace(workspaceSelect.value));
+  $("new-workspace-btn").addEventListener("click", createWorkspace);
+  $("workspace-files-btn").addEventListener("click", openWorkspaceModal);
+  $("workspace-modal-close").addEventListener("click", closeWorkspaceModal);
+  workspaceModal.addEventListener("click", (e) => {
+    if (e.target === workspaceModal) closeWorkspaceModal();
+  });
+  $("ws-feishu-bind").addEventListener("click", bindWorkspaceFeishu);
+  $("ws-upload").addEventListener("change", uploadWorkspaceFile);
   agentSelect.addEventListener("change", () => switchAgent(agentSelect.value));
   $("members-btn").addEventListener("click", openMembers);
   $("members-close").addEventListener("click", closeMembers);
@@ -853,6 +1126,7 @@ async function init() {
     await loadTenants();
     await loadMe();
     await loadAgents();
+    await loadWorkspaces();
     await loadSessions();
     const stored = localStorage.getItem("ccs_session_id");
     if (stored && state.sessions.some((s) => s.session_id === stored)) {

@@ -17,6 +17,11 @@ type bindingCode struct {
 	used      bool
 }
 
+type wsBindingCode struct {
+	code contracts.WorkspaceBindingCode
+	used bool
+}
+
 type Memory struct {
 	mu              sync.RWMutex
 	tenants         map[string]contracts.Tenant
@@ -26,6 +31,8 @@ type Memory struct {
 	identityLinks   map[string]contracts.IdentityLink
 	bindingCodes    map[string]*bindingCode
 	channelBindings map[string]contracts.ChannelBinding
+	wsBindingCodes  map[string]*wsBindingCode
+	channelWS       map[string]contracts.ChannelWorkspaceBinding
 }
 
 func NewMemory() *Memory {
@@ -38,6 +45,8 @@ func NewMemory() *Memory {
 		identityLinks:   map[string]contracts.IdentityLink{},
 		bindingCodes:    map[string]*bindingCode{},
 		channelBindings: map[string]contracts.ChannelBinding{},
+		wsBindingCodes:  map[string]*wsBindingCode{},
+		channelWS:       map[string]contracts.ChannelWorkspaceBinding{},
 	}
 	m.tenants["tenant_dev"] = contracts.Tenant{ID: "tenant_dev", Name: "Dev Workspace", CreatedAt: now}
 	m.tenants["tenant_t"] = contracts.Tenant{ID: "tenant_t", Name: "Test Workspace", CreatedAt: now}
@@ -248,5 +257,70 @@ func (m *Memory) CreateChannelBinding(_ context.Context, binding contracts.Chann
 		binding.CreatedAt = time.Now().UTC()
 	}
 	m.channelBindings[k] = binding
+	return nil
+}
+
+func (m *Memory) SetChannelBinding(_ context.Context, binding contracts.ChannelBinding) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k := channelKey(binding.Provider, binding.ChannelID, binding.ThreadID)
+	if binding.CreatedAt.IsZero() {
+		binding.CreatedAt = time.Now().UTC()
+	}
+	if existing, ok := m.channelBindings[k]; ok {
+		existing.SessionID = binding.SessionID
+		existing.TenantID = binding.TenantID
+		m.channelBindings[k] = existing
+		return nil
+	}
+	m.channelBindings[k] = binding
+	return nil
+}
+
+func (m *Memory) CreateWorkspaceBindingCode(_ context.Context, code, tenantID, workspaceID, userID, provider string, expiresAt time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.wsBindingCodes[code] = &wsBindingCode{code: contracts.WorkspaceBindingCode{
+		Code: code, TenantID: tenantID, WorkspaceID: workspaceID,
+		UserID: userID, Provider: provider, ExpiresAt: expiresAt,
+	}}
+	return nil
+}
+
+func (m *Memory) ConsumeWorkspaceBindingCode(_ context.Context, code, provider string) (contracts.WorkspaceBindingCode, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	bc, ok := m.wsBindingCodes[code]
+	if !ok || bc.used || bc.code.Provider != provider || bc.code.ExpiresAt.Before(time.Now()) {
+		return contracts.WorkspaceBindingCode{}, store.ErrNotFound
+	}
+	bc.used = true
+	now := time.Now().UTC()
+	bc.code.UsedAt = &now
+	return bc.code, nil
+}
+
+func (m *Memory) GetChannelWorkspaceBinding(_ context.Context, provider, channelID, threadID string) (contracts.ChannelWorkspaceBinding, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	b, ok := m.channelWS[channelKey(provider, channelID, threadID)]
+	if !ok {
+		return b, store.ErrNotFound
+	}
+	return b, nil
+}
+
+func (m *Memory) SetChannelWorkspaceBinding(_ context.Context, binding contracts.ChannelWorkspaceBinding) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	binding.UpdatedAt = time.Now().UTC()
+	m.channelWS[channelKey(binding.Provider, binding.ChannelID, binding.ThreadID)] = binding
+	return nil
+}
+
+func (m *Memory) DeleteChannelWorkspaceBinding(_ context.Context, provider, channelID, threadID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.channelWS, channelKey(provider, channelID, threadID))
 	return nil
 }

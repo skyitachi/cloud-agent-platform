@@ -25,9 +25,21 @@
       </div>
 
       <div class="workspace">
-        <label class="label" for="tenant-select">组织 / 工作区</label>
+        <label class="label" for="tenant-select">组织</label>
         <div class="select-wrap">
           <select id="tenant-select" aria-label="切换组织"></select>
+        </div>
+      </div>
+
+      <div class="workspace">
+        <label class="label" for="workspace-select">工作区</label>
+        <div class="workspace-row">
+          <div class="select-wrap">
+            <select id="workspace-select" aria-label="切换工作区"></select>
+          </div>
+          <button class="icon-btn workspace-add" id="new-workspace-btn" type="button" title="新建工作区" aria-label="新建工作区">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+          </button>
         </div>
       </div>
 
@@ -72,6 +84,9 @@
           <p id="session-sub" class="muted">与你的 Agent 开始协作</p>
         </div>
         <div class="topbar-actions">
+          <button class="icon-btn" id="workspace-files-btn" type="button" title="工作区文件" aria-label="工作区文件">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>
+          </button>
           <div class="select-wrap compact">
             <select id="agent-select" aria-label="选择 Agent"></select>
           </div>
@@ -103,6 +118,35 @@
         <div class="composer-hint">Enter 发送 · Shift + Enter 换行</div>
       </form>
     </main>
+  </div>
+
+  <div class="modal" id="workspace-modal" hidden>
+    <div class="modal-card workspace-modal-card" role="dialog" aria-modal="true" aria-labelledby="ws-modal-title">
+      <header class="modal-head">
+        <div>
+          <h2 id="ws-modal-title">工作区文件</h2>
+          <p class="muted" id="ws-modal-sub">持久化目录</p>
+        </div>
+        <button class="icon-btn" id="workspace-modal-close" aria-label="关闭">✕</button>
+      </header>
+      <div class="bind-card">
+        <div>
+          <strong>飞书绑定工作区</strong>
+          <p class="muted">生成一次性绑定码，在飞书发给 Bot，把当前会话绑定到这个工作区。</p>
+        </div>
+        <button class="primary" id="ws-feishu-bind" type="button">生成绑定码</button>
+      </div>
+      <div class="bind-code" id="ws-feishu-code" hidden></div>
+      <div class="ws-toolbar">
+        <label class="primary upload-label">
+          上传文件
+          <input id="ws-upload" type="file" hidden>
+        </label>
+        <a class="ghost-link" id="ws-archive-link" href="#" download>导出全部 (.tar.gz)</a>
+      </div>
+      <div class="file-list" id="ws-file-list"></div>
+      <pre class="file-preview" id="ws-preview" hidden></pre>
+    </div>
   </div>
 
   <div class="modal" id="members-modal" hidden>

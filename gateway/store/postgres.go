@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -57,10 +58,10 @@ func timeOrNil(t *time.Time) any {
 func scanSession(row scanner) (contracts.Session, error) {
 	var s contracts.Session
 	var status string
-	var title, workspaceRef pgtype.Text
+	var title, workspaceRef, workspaceID pgtype.Text
 	if err := row.Scan(
 		&s.ID, &s.TenantID, &s.AgentID, &s.OwnerID, &status,
-		&title, &workspaceRef, &s.CreatedAt, &s.UpdatedAt,
+		&title, &workspaceRef, &workspaceID, &s.CreatedAt, &s.UpdatedAt,
 	); err != nil {
 		return s, err
 	}
@@ -70,6 +71,9 @@ func scanSession(row scanner) (contracts.Session, error) {
 	}
 	if workspaceRef.Valid {
 		s.WorkspaceRef = workspaceRef.String
+	}
+	if workspaceID.Valid {
+		s.WorkspaceID = workspaceID.String
 	}
 	return s, nil
 }
@@ -140,17 +144,17 @@ func (p *Postgres) CreateSession(ctx context.Context, s contracts.Session) error
 		s.UpdatedAt = s.CreatedAt
 	}
 	_, err := p.pool.Exec(ctx, `
-		INSERT INTO sessions (id, tenant_id, agent_id, owner_id, status, title, workspace_ref, created_at, updated_at)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+		INSERT INTO sessions (id, tenant_id, agent_id, owner_id, status, title, workspace_ref, workspace_id, created_at, updated_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
 		s.ID, s.TenantID, s.AgentID, s.OwnerID, string(s.Status),
-		textOrNil(s.Title), textOrNil(s.WorkspaceRef), s.CreatedAt, s.UpdatedAt,
+		textOrNil(s.Title), textOrNil(s.WorkspaceRef), textOrNil(s.WorkspaceID), s.CreatedAt, s.UpdatedAt,
 	)
 	return err
 }
 
 func (p *Postgres) GetSession(ctx context.Context, tenantID, sessionID string) (contracts.Session, error) {
 	s, err := scanSession(p.pool.QueryRow(ctx, `
-		SELECT id, tenant_id, agent_id, owner_id, status, title, workspace_ref, created_at, updated_at
+		SELECT id, tenant_id, agent_id, owner_id, status, title, workspace_ref, workspace_id, created_at, updated_at
 		FROM sessions WHERE tenant_id=$1 AND id=$2`, tenantID, sessionID))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return s, ErrNotFound
@@ -163,7 +167,7 @@ func (p *Postgres) ListSessions(ctx context.Context, tenantID string, limit int)
 		limit = 100
 	}
 	rows, err := p.pool.Query(ctx, `
-		SELECT id, tenant_id, agent_id, owner_id, status, title, workspace_ref, created_at, updated_at
+		SELECT id, tenant_id, agent_id, owner_id, status, title, workspace_ref, workspace_id, created_at, updated_at
 		FROM sessions WHERE tenant_id=$1
 		ORDER BY updated_at DESC LIMIT $2`, tenantID, limit)
 	if err != nil {
@@ -443,12 +447,68 @@ func (p *Postgres) CommitTurn(ctx context.Context, c TurnCommit) error {
 		return err
 	}
 
-	if c.ExpectedWorkspaceVersion != curWSVer || c.ExpectedCheckpointVersion != curCPVer {
+	if c.WorkspaceID != "" {
+		if c.ExpectedCheckpointVersion != curCPVer {
+			return ErrConflict
+		}
+	} else if c.ExpectedWorkspaceVersion != curWSVer || c.ExpectedCheckpointVersion != curCPVer {
 		return ErrConflict
 	}
 
 	wsID, wsVer := curWSID.String, curWSVer
-	if c.WorkspaceSnapshot != nil {
+	if c.WorkspaceID != "" {
+		var curVer, quota int64
+		var status string
+		err := tx.QueryRow(ctx, `
+			SELECT current_version, quota_bytes, status FROM workspaces
+			WHERE tenant_id=$1 AND id=$2 FOR UPDATE`, c.TenantID, c.WorkspaceID,
+		).Scan(&curVer, &quota, &status)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if status == "deleted" {
+			return ErrNotFound
+		}
+		if curVer != c.ExpectedWorkspaceVersion {
+			return ErrConflict
+		}
+		if c.WorkspaceFencingToken != 0 {
+			var leaseToken int64
+			err := tx.QueryRow(ctx, `
+				SELECT fencing_token FROM workspace_leases WHERE workspace_id=$1`,
+				c.WorkspaceID).Scan(&leaseToken)
+			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+				return err
+			}
+			if err == nil && leaseToken != c.WorkspaceFencingToken {
+				return ErrConflict
+			}
+		}
+		if quota > 0 && c.WorkspaceSizeBytes > quota {
+			return ErrConflict
+		}
+		snapID := "wss_" + NewID()[:16]
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO workspace_snapshots
+				(id, tenant_id, workspace_id, version, manifest_uri, size_bytes, file_count, fencing_token, turn_id)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+			snapID, c.TenantID, c.WorkspaceID, curVer+1, c.WorkspaceManifestURI,
+			c.WorkspaceSizeBytes, c.WorkspaceFileCount, c.WorkspaceFencingToken, textOrNil(c.TurnID),
+		); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `
+			UPDATE workspaces
+			SET current_version=$3, current_snapshot_id=$4, used_bytes=$5, updated_at=now()
+			WHERE tenant_id=$1 AND id=$2`,
+			c.TenantID, c.WorkspaceID, curVer+1, snapID, c.WorkspaceSizeBytes,
+		); err != nil {
+			return err
+		}
+	} else if c.WorkspaceSnapshot != nil {
 		if c.WorkspaceSnapshot.Version <= 0 {
 			c.WorkspaceSnapshot.Version = curWSVer + 1
 		}
@@ -765,4 +825,382 @@ func (p *Postgres) ActiveTurn(ctx context.Context, tenantID, sessionID string) (
 		return t, ErrNotFound
 	}
 	return t, err
+}
+
+// ---- Workspace methods ----
+
+func scanWorkspace(row scanner) (contracts.Workspace, error) {
+	var w contracts.Workspace
+	var status string
+	var snapshotID pgtype.Text
+	var deletedAt pgtype.Timestamptz
+	if err := row.Scan(
+		&w.ID, &w.TenantID, &w.OwnerID, &w.Name, &w.Slug, &status,
+		&w.CurrentVersion, &snapshotID, &w.QuotaBytes, &w.UsedBytes,
+		&w.CreatedAt, &w.UpdatedAt, &deletedAt,
+	); err != nil {
+		return w, err
+	}
+	w.Status = status
+	if snapshotID.Valid {
+		w.CurrentSnapshotID = snapshotID.String
+	}
+	return w, nil
+}
+
+const workspaceCols = `id, tenant_id, owner_id, name, slug, status, current_version,
+	current_snapshot_id, quota_bytes, used_bytes, created_at, updated_at, deleted_at`
+
+func (p *Postgres) CreateWorkspace(ctx context.Context, w contracts.Workspace) error {
+	now := time.Now().UTC()
+	if w.CreatedAt.IsZero() {
+		w.CreatedAt = now
+	}
+	if w.UpdatedAt.IsZero() {
+		w.UpdatedAt = w.CreatedAt
+	}
+	if w.Status == "" {
+		w.Status = "active"
+	}
+	if w.QuotaBytes <= 0 {
+		w.QuotaBytes = 2 << 30
+	}
+	_, err := p.pool.Exec(ctx, `
+		INSERT INTO workspaces (id, tenant_id, owner_id, name, slug, status, quota_bytes, created_at, updated_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+		w.ID, w.TenantID, w.OwnerID, w.Name, w.Slug, w.Status, w.QuotaBytes, w.CreatedAt, w.UpdatedAt)
+	if isUniqueViolation(err) {
+		return ErrConflict
+	}
+	return err
+}
+
+func (p *Postgres) GetWorkspace(ctx context.Context, tenantID, workspaceID string) (contracts.Workspace, error) {
+	w, err := scanWorkspace(p.pool.QueryRow(ctx, `
+		SELECT `+workspaceCols+` FROM workspaces
+		WHERE tenant_id=$1 AND id=$2 AND status <> 'deleted'`, tenantID, workspaceID))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return w, ErrNotFound
+	}
+	return w, err
+}
+
+func (p *Postgres) GetWorkspaceBySlug(ctx context.Context, tenantID, slug string) (contracts.Workspace, error) {
+	w, err := scanWorkspace(p.pool.QueryRow(ctx, `
+		SELECT `+workspaceCols+` FROM workspaces
+		WHERE tenant_id=$1 AND slug=$2 AND status <> 'deleted'`, tenantID, slug))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return w, ErrNotFound
+	}
+	return w, err
+}
+
+func (p *Postgres) ListWorkspaces(ctx context.Context, tenantID string) ([]contracts.Workspace, error) {
+	rows, err := p.pool.Query(ctx, `
+		SELECT `+workspaceCols+` FROM workspaces
+		WHERE tenant_id=$1 AND status <> 'deleted'
+		ORDER BY (slug = 'default') DESC, updated_at DESC`, tenantID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []contracts.Workspace
+	for rows.Next() {
+		w, err := scanWorkspace(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, w)
+	}
+	return out, rows.Err()
+}
+
+func (p *Postgres) UpdateWorkspaceName(ctx context.Context, tenantID, workspaceID, name string) error {
+	tag, err := p.pool.Exec(ctx, `
+		UPDATE workspaces SET name=$3, updated_at=now()
+		WHERE tenant_id=$1 AND id=$2 AND status <> 'deleted'`,
+		tenantID, workspaceID, name)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (p *Postgres) DeleteWorkspace(ctx context.Context, tenantID, workspaceID string) error {
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	var status string
+	err = tx.QueryRow(ctx, `
+		SELECT status FROM workspaces WHERE tenant_id=$1 AND id=$2 FOR UPDATE`,
+		tenantID, workspaceID).Scan(&status)
+	if errors.Is(err, pgx.ErrNoRows) || status == "deleted" {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	var activeLease bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS(SELECT 1 FROM workspace_leases WHERE workspace_id=$1 AND expires_at > now())`,
+		workspaceID).Scan(&activeLease); err != nil {
+		return err
+	}
+	if activeLease {
+		return ErrConflict
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE workspaces SET status='deleted', deleted_at=now(), updated_at=now()
+		WHERE tenant_id=$1 AND id=$2`, tenantID, workspaceID); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+func (p *Postgres) EnsureDefaultWorkspace(ctx context.Context, tenantID, ownerID string) (contracts.Workspace, error) {
+	if w, err := p.GetWorkspaceBySlug(ctx, tenantID, "default"); err == nil {
+		return w, nil
+	} else if !errors.Is(err, ErrNotFound) {
+		return contracts.Workspace{}, err
+	}
+	if ownerID == "" {
+		return contracts.Workspace{}, fmt.Errorf("store: default workspace needs an owner")
+	}
+	id := "ws_" + NewID()[:16]
+	now := time.Now().UTC()
+	_, err := p.pool.Exec(ctx, `
+		INSERT INTO workspaces (id, tenant_id, owner_id, name, slug, status, quota_bytes, created_at, updated_at)
+		VALUES ($1,$2,$3,'默认工作区','default','active',$4,$5,$5)
+		ON CONFLICT (tenant_id, slug) WHERE deleted_at IS NULL DO NOTHING`,
+		id, tenantID, ownerID, int64(2<<30), now)
+	if err != nil && !isUniqueViolation(err) {
+		return contracts.Workspace{}, err
+	}
+	return p.GetWorkspaceBySlug(ctx, tenantID, "default")
+}
+
+func (p *Postgres) SetSessionWorkspace(ctx context.Context, tenantID, sessionID, workspaceID string) error {
+	tag, err := p.pool.Exec(ctx, `
+		UPDATE sessions SET workspace_id=$3, updated_at=now()
+		WHERE tenant_id=$1 AND id=$2`, tenantID, sessionID, workspaceID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func scanWorkspaceSnapshot(row scanner) (contracts.WorkspaceSnapshot, error) {
+	var s contracts.WorkspaceSnapshot
+	var turnID pgtype.Text
+	if err := row.Scan(
+		&s.ID, &s.TenantID, &s.WorkspaceID, &s.Version, &s.ManifestURI,
+		&s.SizeBytes, &s.FileCount, &s.FencingToken, &turnID, &s.CreatedAt,
+	); err != nil {
+		return s, err
+	}
+	if turnID.Valid {
+		s.TurnID = turnID.String
+	}
+	return s, nil
+}
+
+func (p *Postgres) GetWorkspaceSnapshot(ctx context.Context, tenantID, snapshotID string) (contracts.WorkspaceSnapshot, error) {
+	s, err := scanWorkspaceSnapshot(p.pool.QueryRow(ctx, `
+		SELECT id, tenant_id, workspace_id, version, manifest_uri, size_bytes,
+		       file_count, fencing_token, turn_id, created_at
+		FROM workspace_snapshots WHERE tenant_id=$1 AND id=$2`, tenantID, snapshotID))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return s, ErrNotFound
+	}
+	return s, err
+}
+
+func (p *Postgres) ListWorkspaceSnapshots(ctx context.Context, tenantID, workspaceID string, limit int) ([]contracts.WorkspaceSnapshot, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	rows, err := p.pool.Query(ctx, `
+		SELECT id, tenant_id, workspace_id, version, manifest_uri, size_bytes,
+		       file_count, fencing_token, turn_id, created_at
+		FROM workspace_snapshots
+		WHERE tenant_id=$1 AND workspace_id=$2
+		ORDER BY version DESC LIMIT $3`, tenantID, workspaceID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []contracts.WorkspaceSnapshot
+	for rows.Next() {
+		s, err := scanWorkspaceSnapshot(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
+func (p *Postgres) CommitWorkspaceVersion(ctx context.Context, c contracts.WorkspaceVersionCommit) error {
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var curVer, quota int64
+	var status string
+	err = tx.QueryRow(ctx, `
+		SELECT current_version, quota_bytes, status FROM workspaces
+		WHERE tenant_id=$1 AND id=$2 FOR UPDATE`, c.TenantID, c.WorkspaceID,
+	).Scan(&curVer, &quota, &status)
+	if errors.Is(err, pgx.ErrNoRows) || status == "deleted" {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if curVer != c.ExpectedVersion {
+		return ErrConflict
+	}
+	if c.FencingToken != 0 {
+		var leaseToken int64
+		err := tx.QueryRow(ctx, `SELECT fencing_token FROM workspace_leases WHERE workspace_id=$1`,
+			c.WorkspaceID).Scan(&leaseToken)
+		if err == nil && leaseToken != c.FencingToken {
+			return ErrConflict
+		} else if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+	}
+	if quota > 0 && c.SizeBytes > quota {
+		return ErrConflict
+	}
+	snapID := "wss_" + NewID()[:16]
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO workspace_snapshots
+			(id, tenant_id, workspace_id, version, manifest_uri, size_bytes, file_count, fencing_token)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+		snapID, c.TenantID, c.WorkspaceID, curVer+1, c.ManifestURI,
+		c.SizeBytes, c.FileCount, c.FencingToken); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE workspaces
+		SET current_version=$3, current_snapshot_id=$4, used_bytes=$5, updated_at=now()
+		WHERE tenant_id=$1 AND id=$2`,
+		c.TenantID, c.WorkspaceID, curVer+1, snapID, c.SizeBytes); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+func (p *Postgres) AcquireWorkspaceLease(ctx context.Context, l contracts.WorkspaceLease) (contracts.WorkspaceLease, error) {
+	if l.ExpiresAt.IsZero() {
+		l.ExpiresAt = time.Now().UTC().Add(time.Minute)
+	}
+	var token int64
+	err := p.pool.QueryRow(ctx, `
+		INSERT INTO workspace_leases
+			(workspace_id, tenant_id, holder_id, session_id, turn_id, fencing_token, expires_at, updated_at)
+		VALUES ($1,$2,$3,$4,$5,1,$6,now())
+		ON CONFLICT (workspace_id) DO UPDATE SET
+			tenant_id=EXCLUDED.tenant_id,
+			holder_id=EXCLUDED.holder_id,
+			session_id=EXCLUDED.session_id,
+			turn_id=EXCLUDED.turn_id,
+			fencing_token=workspace_leases.fencing_token + 1,
+			expires_at=EXCLUDED.expires_at,
+			updated_at=now()
+		WHERE workspace_leases.expires_at < now()
+		   OR (workspace_leases.session_id = EXCLUDED.session_id
+		       AND workspace_leases.turn_id = EXCLUDED.turn_id)
+		RETURNING fencing_token`,
+		l.WorkspaceID, l.TenantID, l.HolderID,
+		textOrNil(l.SessionID), textOrNil(l.TurnID), l.ExpiresAt,
+	).Scan(&token)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return contracts.WorkspaceLease{}, ErrConflict
+	}
+	if err != nil {
+		return contracts.WorkspaceLease{}, err
+	}
+	l.FencingToken = token
+	l.UpdatedAt = time.Now().UTC()
+	return l, nil
+}
+
+func (p *Postgres) RenewWorkspaceLease(ctx context.Context, workspaceID string, fencingToken int64, expiresAt time.Time) error {
+	tag, err := p.pool.Exec(ctx, `
+		UPDATE workspace_leases SET expires_at=$3, updated_at=now()
+		WHERE workspace_id=$1 AND fencing_token=$2`, workspaceID, fencingToken, expiresAt)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (p *Postgres) ReleaseWorkspaceLease(ctx context.Context, workspaceID string, fencingToken int64) error {
+	if fencingToken == 0 {
+		_, err := p.pool.Exec(ctx, `DELETE FROM workspace_leases WHERE workspace_id=$1`, workspaceID)
+		return err
+	}
+	_, err := p.pool.Exec(ctx, `
+		DELETE FROM workspace_leases WHERE workspace_id=$1 AND fencing_token=$2`,
+		workspaceID, fencingToken)
+	return err
+}
+
+func (p *Postgres) GetWorkspaceLease(ctx context.Context, workspaceID string) (contracts.WorkspaceLease, error) {
+	var l contracts.WorkspaceLease
+	var holderID, sessionID, turnID pgtype.Text
+	err := p.pool.QueryRow(ctx, `
+		SELECT workspace_id, tenant_id, holder_id, session_id, turn_id, fencing_token, expires_at, updated_at
+		FROM workspace_leases WHERE workspace_id=$1`, workspaceID,
+	).Scan(&l.WorkspaceID, &l.TenantID, &holderID, &sessionID, &turnID,
+		&l.FencingToken, &l.ExpiresAt, &l.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return l, ErrNotFound
+	}
+	if err != nil {
+		return l, err
+	}
+	l.HolderID = holderID.String
+	l.SessionID = sessionID.String
+	l.TurnID = turnID.String
+	return l, nil
+}
+
+func (p *Postgres) RecoverStaleState(ctx context.Context) (int, error) {
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	tag, err := tx.Exec(ctx, `
+		UPDATE turns SET status='failed', finished_at=now()
+		WHERE status IN ('queued','running')`)
+	if err != nil {
+		return 0, err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM workspace_leases`); err != nil {
+		return 0, err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM session_leases`); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, err
+	}
+	return int(tag.RowsAffected()), nil
 }
