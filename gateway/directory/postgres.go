@@ -339,3 +339,142 @@ func (p *Postgres) DeleteChannelWorkspaceBinding(ctx context.Context, provider, 
 		provider, channelID, threadID)
 	return err
 }
+
+func (p *Postgres) GetSessionMemberRole(ctx context.Context, tenantID, sessionID, userID string) (string, error) {
+	var role string
+	err := p.pool.QueryRow(ctx, `
+		SELECT role FROM session_members
+		WHERE tenant_id=$1 AND session_id=$2 AND user_id=$3`,
+		tenantID, sessionID, userID).Scan(&role)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", store.ErrNotFound
+	}
+	return role, err
+}
+
+func (p *Postgres) ListSessionMembers(ctx context.Context, tenantID, sessionID string) ([]contracts.SessionMember, error) {
+	rows, err := p.pool.Query(ctx, `
+		SELECT sm.tenant_id, sm.session_id, sm.user_id, sm.role,
+		       u.email, u.display_name, sm.created_at
+		FROM session_members sm
+		JOIN users u ON u.id = sm.user_id
+		WHERE sm.tenant_id=$1 AND sm.session_id=$2
+		ORDER BY (sm.role = 'owner') DESC, sm.created_at`,
+		tenantID, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []contracts.SessionMember
+	for rows.Next() {
+		var m contracts.SessionMember
+		var email, name pgtype.Text
+		if err := rows.Scan(&m.TenantID, &m.SessionID, &m.UserID, &m.Role,
+			&email, &name, &m.CreatedAt); err != nil {
+			return nil, err
+		}
+		if email.Valid {
+			m.Email = email.String
+		}
+		if name.Valid {
+			m.DisplayName = name.String
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+func (p *Postgres) UpsertSessionMember(ctx context.Context, m contracts.SessionMember) error {
+	_, err := p.pool.Exec(ctx, `
+		INSERT INTO session_members (tenant_id, session_id, user_id, role)
+		VALUES ($1,$2,$3,$4)
+		ON CONFLICT (session_id, user_id) DO UPDATE SET
+			role=EXCLUDED.role`,
+		m.TenantID, m.SessionID, m.UserID, m.Role)
+	return err
+}
+
+func (p *Postgres) RemoveSessionMember(ctx context.Context, tenantID, sessionID, userID string) error {
+	tag, err := p.pool.Exec(ctx, `
+		DELETE FROM session_members
+		WHERE tenant_id=$1 AND session_id=$2 AND user_id=$3`,
+		tenantID, sessionID, userID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return store.ErrNotFound
+	}
+	return nil
+}
+
+func (p *Postgres) CreateUserAPIKey(ctx context.Context, key contracts.UserAPIKey, keyHash string) error {
+	if key.CreatedAt.IsZero() {
+		key.CreatedAt = time.Now().UTC()
+	}
+	_, err := p.pool.Exec(ctx, `
+		INSERT INTO user_api_keys (id, tenant_id, user_id, name, key_prefix, key_hash, created_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+		key.ID, key.TenantID, key.UserID, key.Name, key.KeyPrefix, keyHash, key.CreatedAt)
+	return err
+}
+
+func (p *Postgres) ListUserAPIKeys(ctx context.Context, tenantID, userID string) ([]contracts.UserAPIKey, error) {
+	rows, err := p.pool.Query(ctx, `
+		SELECT id, tenant_id, user_id, name, key_prefix, created_at, last_used_at, revoked_at
+		FROM user_api_keys
+		WHERE tenant_id=$1 AND user_id=$2 AND revoked_at IS NULL
+		ORDER BY created_at DESC`, tenantID, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []contracts.UserAPIKey
+	for rows.Next() {
+		var k contracts.UserAPIKey
+		var lastUsed pgtype.Timestamptz
+		if err := rows.Scan(&k.ID, &k.TenantID, &k.UserID, &k.Name, &k.KeyPrefix,
+			&k.CreatedAt, &lastUsed, &k.RevokedAt); err != nil {
+			return nil, err
+		}
+		if lastUsed.Valid {
+			t := lastUsed.Time
+			k.LastUsedAt = &t
+		}
+		out = append(out, k)
+	}
+	return out, rows.Err()
+}
+
+func (p *Postgres) RevokeUserAPIKey(ctx context.Context, tenantID, userID, keyID string) error {
+	tag, err := p.pool.Exec(ctx, `
+		UPDATE user_api_keys SET revoked_at=now()
+		WHERE id=$1 AND tenant_id=$2 AND user_id=$3 AND revoked_at IS NULL`,
+		keyID, tenantID, userID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return store.ErrNotFound
+	}
+	return nil
+}
+
+func (p *Postgres) LookupUserAPIKey(ctx context.Context, keyHash string) (contracts.UserAPIKey, error) {
+	var k contracts.UserAPIKey
+	err := p.pool.QueryRow(ctx, `
+		SELECT id, tenant_id, user_id, name, key_prefix, created_at, revoked_at
+		FROM user_api_keys
+		WHERE key_hash=$1 AND revoked_at IS NULL`, keyHash,
+	).Scan(&k.ID, &k.TenantID, &k.UserID, &k.Name, &k.KeyPrefix, &k.CreatedAt, &k.RevokedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return k, store.ErrNotFound
+	}
+	return k, err
+}
+
+func (p *Postgres) TouchUserAPIKey(ctx context.Context, keyID string) error {
+	_, err := p.pool.Exec(ctx, `
+		UPDATE user_api_keys SET last_used_at=now() WHERE id=$1`, keyID)
+	return err
+}

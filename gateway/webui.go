@@ -42,7 +42,13 @@ func webAPIHandler(api http.Handler, apiKey string) http.Handler {
 		r2 := r.Clone(r.Context())
 		r2.URL.Path = path
 		r2.RequestURI = path
-		r2.Header.Set("X-API-Key", apiKey)
+		if r2.Header.Get("X-API-Key") == "" {
+			if c, err := r.Cookie("ccs_api_key"); err == nil && strings.TrimSpace(c.Value) != "" {
+				r2.Header.Set("X-API-Key", strings.TrimSpace(c.Value))
+			} else {
+				r2.Header.Set("X-API-Key", apiKey)
+			}
+		}
 		api.ServeHTTP(w, r2)
 	})
 }

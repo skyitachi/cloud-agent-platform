@@ -102,3 +102,26 @@ func TestPrincipalContext(t *testing.T) {
 		t.Fatalf("principal = %+v, ok=%v", p, ok)
 	}
 }
+
+func TestResolverFallback(t *testing.T) {
+	a, err := NewStaticAPIKeys([]KeyEntry{{Key: "static", TenantID: "t", UserID: "u", Role: "owner"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.SetResolver(func(_ context.Context, key string) (Principal, bool) {
+		if key == "personal" {
+			return Principal{TenantID: "t2", UserID: "u2", Role: "member"}, true
+		}
+		return Principal{}, false
+	})
+	r := httptest.NewRequest(http.MethodGet, "/", nil)
+	r.Header.Set("X-API-Key", "personal")
+	p, err := a.Authenticate(r)
+	if err != nil || p.UserID != "u2" || p.Role != "member" {
+		t.Fatalf("personal key = %+v, %v", p, err)
+	}
+	r.Header.Set("X-API-Key", "nope")
+	if _, err := a.Authenticate(r); err == nil {
+		t.Fatal("unknown key accepted")
+	}
+}

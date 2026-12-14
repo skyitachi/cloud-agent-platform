@@ -62,6 +62,9 @@
           </div>
         </div>
         <div class="footer-actions">
+          <button class="icon-btn" id="login-btn" title="登录 / API Key" aria-label="登录">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="8" cy="15" r="4"/><path d="m11 12 8-8 2 2-2 2 2 2-3 3-2-2-2 2"/></svg>
+          </button>
           <button class="icon-btn" id="members-btn" title="成员" aria-label="成员">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M16 19v-1.5a4 4 0 0 0-4-4H7a4 4 0 0 0-4 4V19"/><circle cx="9.5" cy="7.5" r="3.5"/><path d="M17 11a3.5 3.5 0 1 0 0-7"/><path d="M21 19v-1.5a4 4 0 0 0-3-3.87"/></svg>
           </button>
@@ -86,6 +89,9 @@
         <div class="topbar-actions">
           <button class="icon-btn" id="workspace-files-btn" type="button" title="工作区文件" aria-label="工作区文件">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>
+          </button>
+          <button class="icon-btn" id="session-share-btn" type="button" title="共享会话" aria-label="共享会话">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="18" cy="5" r="2.5"/><circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="19" r="2.5"/><path d="m8.2 10.8 7.6-4.6M8.2 13.2l7.6 4.6"/></svg>
           </button>
           <div class="select-wrap compact">
             <select id="agent-select" aria-label="选择 Agent"></select>
@@ -149,6 +155,28 @@
     </div>
   </div>
 
+  <div class="modal" id="session-members-modal" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="session-members-title">
+      <header class="modal-head">
+        <div>
+          <h2 id="session-members-title">共享会话</h2>
+          <p class="muted" id="session-members-sub">会话成员</p>
+        </div>
+        <button class="icon-btn" id="session-members-close" aria-label="关闭">✕</button>
+      </header>
+      <div class="members" id="session-members-list"></div>
+      <form class="member-form" id="session-member-form">
+        <input id="session-member-email" type="email" placeholder="邮箱" required>
+        <select id="session-member-role" aria-label="会话角色">
+          <option value="editor">编辑者</option>
+          <option value="viewer">只读</option>
+          <option value="owner">所有者</option>
+        </select>
+        <button class="primary" type="submit">添加</button>
+      </form>
+    </div>
+  </div>
+
   <div class="modal" id="members-modal" hidden>
     <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="members-title">
       <header class="modal-head">
@@ -167,6 +195,7 @@
         <button class="primary" id="feishu-bind" type="button">生成绑定码</button>
       </div>
       <div class="bind-code" id="feishu-code" hidden></div>
+      <div class="bind-code" id="member-key" hidden></div>
       <form class="member-form" id="member-form">
         <input id="member-email" type="email" placeholder="邮箱" required>
         <select id="member-role" aria-label="角色">
@@ -176,6 +205,29 @@
         </select>
         <button class="primary" type="submit">添加</button>
       </form>
+    </div>
+  </div>
+
+  <div class="modal" id="login-modal" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="login-title">
+      <header class="modal-head">
+        <div>
+          <h2 id="login-title">登录</h2>
+          <p class="muted">使用个人 API Key 以你自己的身份访问平台</p>
+        </div>
+        <button class="icon-btn" id="login-close" aria-label="关闭">✕</button>
+      </header>
+      <form class="member-form" id="login-form">
+        <input id="login-key" type="password" placeholder="ccsk_... 或 API Key" autocomplete="off" required>
+        <button class="primary" type="submit">登录</button>
+      </form>
+      <div class="bind-card">
+        <div>
+          <strong>退出当前账号</strong>
+          <p class="muted">清除浏览器中保存的个人 API Key；未登录时回退到默认演示账号。</p>
+        </div>
+        <button id="logout-btn" type="button">清除 Key</button>
+      </div>
     </div>
   </div>
 

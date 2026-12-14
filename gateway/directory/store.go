@@ -36,6 +36,29 @@ type Store interface {
 	GetChannelWorkspaceBinding(ctx context.Context, provider, channelID, threadID string) (contracts.ChannelWorkspaceBinding, error)
 	SetChannelWorkspaceBinding(ctx context.Context, binding contracts.ChannelWorkspaceBinding) error
 	DeleteChannelWorkspaceBinding(ctx context.Context, provider, channelID, threadID string) error
+
+	// Shared-session RBAC.
+	GetSessionMemberRole(ctx context.Context, tenantID, sessionID, userID string) (string, error)
+	ListSessionMembers(ctx context.Context, tenantID, sessionID string) ([]contracts.SessionMember, error)
+	UpsertSessionMember(ctx context.Context, m contracts.SessionMember) error
+	RemoveSessionMember(ctx context.Context, tenantID, sessionID, userID string) error
+
+	// Personal API keys.
+	CreateUserAPIKey(ctx context.Context, key contracts.UserAPIKey, keyHash string) error
+	ListUserAPIKeys(ctx context.Context, tenantID, userID string) ([]contracts.UserAPIKey, error)
+	RevokeUserAPIKey(ctx context.Context, tenantID, userID, keyID string) error
+	LookupUserAPIKey(ctx context.Context, keyHash string) (contracts.UserAPIKey, error)
+	TouchUserAPIKey(ctx context.Context, keyID string) error
+}
+
+// ValidSessionRole reports whether role is a session membership role.
+func ValidSessionRole(role string) bool {
+	switch role {
+	case "owner", "editor", "viewer":
+		return true
+	default:
+		return false
+	}
 }
 
 // ValidRole reports whether role is a tenant membership role.

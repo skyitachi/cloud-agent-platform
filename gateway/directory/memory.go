@@ -33,6 +33,9 @@ type Memory struct {
 	channelBindings map[string]contracts.ChannelBinding
 	wsBindingCodes  map[string]*wsBindingCode
 	channelWS       map[string]contracts.ChannelWorkspaceBinding
+	sessionMembers  map[string]contracts.SessionMember
+	apiKeys         map[string]contracts.UserAPIKey
+	apiKeyHashes    map[string]string // hash -> key id
 }
 
 func NewMemory() *Memory {
@@ -47,6 +50,9 @@ func NewMemory() *Memory {
 		channelBindings: map[string]contracts.ChannelBinding{},
 		wsBindingCodes:  map[string]*wsBindingCode{},
 		channelWS:       map[string]contracts.ChannelWorkspaceBinding{},
+		sessionMembers:  map[string]contracts.SessionMember{},
+		apiKeys:         map[string]contracts.UserAPIKey{},
+		apiKeyHashes:    map[string]string{},
 	}
 	m.tenants["tenant_dev"] = contracts.Tenant{ID: "tenant_dev", Name: "Dev Workspace", CreatedAt: now}
 	m.tenants["tenant_t"] = contracts.Tenant{ID: "tenant_t", Name: "Test Workspace", CreatedAt: now}
@@ -322,5 +328,132 @@ func (m *Memory) DeleteChannelWorkspaceBinding(_ context.Context, provider, chan
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	delete(m.channelWS, channelKey(provider, channelID, threadID))
+	return nil
+}
+
+func sessionMemberKey(tenantID, sessionID, userID string) string {
+	return tenantID + "|" + sessionID + "|" + userID
+}
+
+func (m *Memory) GetSessionMemberRole(_ context.Context, tenantID, sessionID, userID string) (string, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	mem, ok := m.sessionMembers[sessionMemberKey(tenantID, sessionID, userID)]
+	if !ok {
+		return "", store.ErrNotFound
+	}
+	return mem.Role, nil
+}
+
+func (m *Memory) ListSessionMembers(_ context.Context, tenantID, sessionID string) ([]contracts.SessionMember, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var out []contracts.SessionMember
+	for _, mem := range m.sessionMembers {
+		if mem.TenantID == tenantID && mem.SessionID == sessionID {
+			out = append(out, mem)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Role == "owner" && out[j].Role != "owner" {
+			return true
+		}
+		if out[j].Role == "owner" && out[i].Role != "owner" {
+			return false
+		}
+		return out[i].CreatedAt.Before(out[j].CreatedAt)
+	})
+	return out, nil
+}
+
+func (m *Memory) UpsertSessionMember(_ context.Context, mem contracts.SessionMember) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if mem.CreatedAt.IsZero() {
+		mem.CreatedAt = time.Now().UTC()
+	}
+	if u, ok := m.users[mem.UserID]; ok {
+		mem.Email = u.Email
+		mem.DisplayName = u.DisplayName
+	}
+	m.sessionMembers[sessionMemberKey(mem.TenantID, mem.SessionID, mem.UserID)] = mem
+	return nil
+}
+
+func (m *Memory) RemoveSessionMember(_ context.Context, tenantID, sessionID, userID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k := sessionMemberKey(tenantID, sessionID, userID)
+	if _, ok := m.sessionMembers[k]; !ok {
+		return store.ErrNotFound
+	}
+	delete(m.sessionMembers, k)
+	return nil
+}
+
+func (m *Memory) CreateUserAPIKey(_ context.Context, key contracts.UserAPIKey, keyHash string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if key.CreatedAt.IsZero() {
+		key.CreatedAt = time.Now().UTC()
+	}
+	if _, exists := m.apiKeyHashes[keyHash]; exists {
+		return store.ErrConflict
+	}
+	m.apiKeys[key.ID] = key
+	m.apiKeyHashes[keyHash] = key.ID
+	return nil
+}
+
+func (m *Memory) ListUserAPIKeys(_ context.Context, tenantID, userID string) ([]contracts.UserAPIKey, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var out []contracts.UserAPIKey
+	for _, k := range m.apiKeys {
+		if k.TenantID == tenantID && k.UserID == userID && k.RevokedAt == nil {
+			out = append(out, k)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) })
+	return out, nil
+}
+
+func (m *Memory) RevokeUserAPIKey(_ context.Context, tenantID, userID, keyID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k, ok := m.apiKeys[keyID]
+	if !ok || k.TenantID != tenantID || k.UserID != userID || k.RevokedAt != nil {
+		return store.ErrNotFound
+	}
+	now := time.Now().UTC()
+	k.RevokedAt = &now
+	m.apiKeys[keyID] = k
+	return nil
+}
+
+func (m *Memory) LookupUserAPIKey(_ context.Context, keyHash string) (contracts.UserAPIKey, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	id, ok := m.apiKeyHashes[keyHash]
+	if !ok {
+		return contracts.UserAPIKey{}, store.ErrNotFound
+	}
+	k, ok := m.apiKeys[id]
+	if !ok || k.RevokedAt != nil {
+		return contracts.UserAPIKey{}, store.ErrNotFound
+	}
+	return k, nil
+}
+
+func (m *Memory) TouchUserAPIKey(_ context.Context, keyID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k, ok := m.apiKeys[keyID]
+	if !ok {
+		return store.ErrNotFound
+	}
+	now := time.Now().UTC()
+	k.LastUsedAt = &now
+	m.apiKeys[keyID] = k
 	return nil
 }

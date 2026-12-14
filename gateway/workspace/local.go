@@ -188,3 +188,83 @@ func (l *Local) GetManifest(_ context.Context, uri string) (Manifest, error) {
 	}
 	return m, nil
 }
+
+func (l *Local) DeleteManifest(_ context.Context, uri string) error {
+	const prefix = "file://"
+	if !strings.HasPrefix(uri, prefix) {
+		return fmt.Errorf("workspace: unsupported manifest uri %q", uri)
+	}
+	full, err := filepath.Abs(strings.TrimPrefix(uri, prefix))
+	if err != nil {
+		return err
+	}
+	if full != l.dir && !strings.HasPrefix(full, l.dir+string(os.PathSeparator)) {
+		return fmt.Errorf("workspace: manifest uri escapes root")
+	}
+	if err := os.Remove(full); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
+// Sweep deletes blobs that are not referenced by any manifest on disk and are
+// older than minAge. The age guard protects blobs uploaded by an in-flight
+// turn that has not written its manifest yet.
+func (l *Local) Sweep(_ context.Context, minAge time.Duration) (int, error) {
+	tenantsDir := filepath.Join(l.dir, "tenants")
+	tenants, err := os.ReadDir(tenantsDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	deleted := 0
+	cutoff := time.Now().Add(-minAge)
+	for _, t := range tenants {
+		if !t.IsDir() {
+			continue
+		}
+		tenantDir := filepath.Join(tenantsDir, t.Name())
+		referenced := map[string]bool{}
+		manifestRoot := filepath.Join(tenantDir, "workspaces")
+		_ = filepath.WalkDir(manifestRoot, func(p string, d os.DirEntry, err error) error {
+			if err != nil || d.IsDir() || !strings.HasSuffix(d.Name(), ".json") {
+				return nil
+			}
+			data, err := os.ReadFile(p)
+			if err != nil {
+				return nil
+			}
+			var m Manifest
+			if json.Unmarshal(data, &m) != nil {
+				return nil
+			}
+			for _, e := range m.Entries {
+				if e.SHA256 != "" {
+					referenced[e.SHA256] = true
+				}
+			}
+			return nil
+		})
+		blobRoot := filepath.Join(tenantDir, "blobs")
+		_ = filepath.WalkDir(blobRoot, func(p string, d os.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return nil
+			}
+			name := d.Name()
+			if referenced[name] {
+				return nil
+			}
+			info, err := d.Info()
+			if err != nil || info.ModTime().After(cutoff) {
+				return nil
+			}
+			if os.Remove(p) == nil {
+				deleted++
+			}
+			return nil
+		})
+	}
+	return deleted, nil
+}

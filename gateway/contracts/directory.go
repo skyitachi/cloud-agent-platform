@@ -57,3 +57,27 @@ type ChannelBinding struct {
 	SessionID string    `json:"session_id"`
 	CreatedAt time.Time `json:"created_at"`
 }
+
+// SessionMember is a user's role on one shared session.
+type SessionMember struct {
+	TenantID    string    `json:"tenant_id"`
+	SessionID   string    `json:"session_id"`
+	UserID      string    `json:"user_id"`
+	Role        string    `json:"role"` // owner | editor | viewer
+	Email       string    `json:"email,omitempty"`
+	DisplayName string    `json:"display_name,omitempty"`
+	CreatedAt   time.Time `json:"created_at"`
+}
+
+// UserAPIKey is a personal API key for a platform user. Only the hash and a
+// display prefix are stored; the raw key is returned once at creation.
+type UserAPIKey struct {
+	ID         string     `json:"id"`
+	TenantID   string     `json:"tenant_id"`
+	UserID     string     `json:"user_id"`
+	Name       string     `json:"name,omitempty"`
+	KeyPrefix  string     `json:"key_prefix"`
+	CreatedAt  time.Time  `json:"created_at"`
+	LastUsedAt *time.Time `json:"last_used_at,omitempty"`
+	RevokedAt  *time.Time `json:"revoked_at,omitempty"`
+}

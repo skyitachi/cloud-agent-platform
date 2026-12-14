@@ -432,13 +432,13 @@ func (p *Postgres) CommitTurn(ctx context.Context, c TurnCommit) error {
 		}
 	}
 
-	var curWSID, curCPID, curHead pgtype.Text
+	var curWSID, curCPID, curHead, curNativeID, curNativeHarness pgtype.Text
 	var curWSVer, curCPVer int64
 	err = tx.QueryRow(ctx, `
 		SELECT workspace_snapshot_id, checkpoint_snapshot_id, head_message_id,
-		       workspace_version, checkpoint_version
+		       workspace_version, checkpoint_version, native_id, native_harness
 		FROM session_versions WHERE session_id=$1 FOR UPDATE`, c.SessionID,
-	).Scan(&curWSID, &curCPID, &curHead, &curWSVer, &curCPVer)
+	).Scan(&curWSID, &curCPID, &curHead, &curWSVer, &curCPVer, &curNativeID, &curNativeHarness)
 	exists := true
 	if errors.Is(err, pgx.ErrNoRows) {
 		exists = false
@@ -545,13 +545,19 @@ func (p *Postgres) CommitTurn(ctx context.Context, c TurnCommit) error {
 		head = curHead.String
 	}
 
+	nativeID, nativeHarness := curNativeID.String, curNativeHarness.String
+	if c.NativeID != "" {
+		nativeID, nativeHarness = c.NativeID, c.NativeHarness
+	}
 	if exists {
 		if _, err := tx.Exec(ctx, `
 			UPDATE session_versions
 			SET workspace_snapshot_id=$2, checkpoint_snapshot_id=$3, head_message_id=$4,
-			    workspace_version=$5, checkpoint_version=$6, updated_at=now()
+			    workspace_version=$5, checkpoint_version=$6,
+			    native_id=$7, native_harness=$8, updated_at=now()
 			WHERE session_id=$1`,
 			c.SessionID, textOrNil(wsID), textOrNil(cpID), textOrNil(head), wsVer, cpVer,
+			textOrNil(nativeID), textOrNil(nativeHarness),
 		); err != nil {
 			return err
 		}
@@ -559,9 +565,10 @@ func (p *Postgres) CommitTurn(ctx context.Context, c TurnCommit) error {
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO session_versions
 				(session_id, tenant_id, workspace_snapshot_id, checkpoint_snapshot_id, head_message_id,
-				 workspace_version, checkpoint_version)
-			VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+				 workspace_version, checkpoint_version, native_id, native_harness)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
 			c.SessionID, c.TenantID, textOrNil(wsID), textOrNil(cpID), textOrNil(head), wsVer, cpVer,
+			textOrNil(nativeID), textOrNil(nativeHarness),
 		); err != nil {
 			return err
 		}
@@ -597,13 +604,14 @@ func (p *Postgres) CommitTurn(ctx context.Context, c TurnCommit) error {
 
 func (p *Postgres) GetSessionVersion(ctx context.Context, tenantID, sessionID string) (SessionVersion, error) {
 	var v SessionVersion
-	var wsID, cpID, head pgtype.Text
+	var wsID, cpID, head, nativeID, nativeHarness pgtype.Text
 	err := p.pool.QueryRow(ctx, `
 		SELECT session_id, tenant_id, workspace_snapshot_id, checkpoint_snapshot_id,
-		       head_message_id, workspace_version, checkpoint_version, updated_at
+		       head_message_id, workspace_version, checkpoint_version, native_id, native_harness, updated_at
 		FROM session_versions WHERE tenant_id=$1 AND session_id=$2`,
 		tenantID, sessionID,
-	).Scan(&v.SessionID, &v.TenantID, &wsID, &cpID, &head, &v.WorkspaceVersion, &v.CheckpointVersion, &v.UpdatedAt)
+	).Scan(&v.SessionID, &v.TenantID, &wsID, &cpID, &head, &v.WorkspaceVersion, &v.CheckpointVersion,
+		&nativeID, &nativeHarness, &v.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return v, ErrNotFound
 	}
@@ -618,6 +626,12 @@ func (p *Postgres) GetSessionVersion(ctx context.Context, tenantID, sessionID st
 	}
 	if head.Valid {
 		v.HeadMessageID = head.String
+	}
+	if nativeID.Valid {
+		v.NativeID = nativeID.String
+	}
+	if nativeHarness.Valid {
+		v.NativeHarness = nativeHarness.String
 	}
 	return v, nil
 }
@@ -1203,4 +1217,75 @@ func (p *Postgres) RecoverStaleState(ctx context.Context) (int, error) {
 		return 0, err
 	}
 	return int(tag.RowsAffected()), nil
+}
+
+func (p *Postgres) MarkTurnRunning(ctx context.Context, tenantID, turnID string) (bool, error) {
+	tag, err := p.pool.Exec(ctx, `
+		UPDATE turns SET status='running'
+		WHERE tenant_id=$1 AND id=$2 AND status='queued'`, tenantID, turnID)
+	if err != nil {
+		return false, err
+	}
+	if tag.RowsAffected() == 0 {
+		var exists bool
+		if err := p.pool.QueryRow(ctx, `
+			SELECT EXISTS(SELECT 1 FROM turns WHERE tenant_id=$1 AND id=$2)`,
+			tenantID, turnID).Scan(&exists); err != nil {
+			return false, err
+		}
+		if !exists {
+			return false, ErrNotFound
+		}
+		return false, nil
+	}
+	return true, nil
+}
+
+func (p *Postgres) ListAllWorkspaces(ctx context.Context) ([]contracts.Workspace, error) {
+	rows, err := p.pool.Query(ctx, `
+		SELECT `+workspaceCols+` FROM workspaces ORDER BY created_at`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []contracts.Workspace
+	for rows.Next() {
+		w, err := scanWorkspace(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, w)
+	}
+	return out, rows.Err()
+}
+
+func (p *Postgres) PruneWorkspaceSnapshots(ctx context.Context, tenantID, workspaceID string, keep int) ([]contracts.WorkspaceSnapshot, error) {
+	if keep <= 0 {
+		keep = 20
+	}
+	rows, err := p.pool.Query(ctx, `
+		WITH ranked AS (
+			SELECT id, row_number() OVER (ORDER BY version DESC) AS rn
+			FROM workspace_snapshots
+			WHERE tenant_id=$1 AND workspace_id=$2
+		)
+		DELETE FROM workspace_snapshots ws
+		USING ranked r
+		WHERE ws.id = r.id AND r.rn > $3
+		RETURNING ws.id, ws.tenant_id, ws.workspace_id, ws.version, ws.manifest_uri,
+		          ws.size_bytes, ws.file_count, ws.fencing_token, ws.turn_id, ws.created_at`,
+		tenantID, workspaceID, keep)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []contracts.WorkspaceSnapshot
+	for rows.Next() {
+		s, err := scanWorkspaceSnapshot(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
 }

@@ -42,6 +42,8 @@ type Store interface {
 	PutManifest(ctx context.Context, tenantID, workspaceID string, version int64, m Manifest) (string, error)
 	// GetManifest loads a manifest by the URI returned from PutManifest.
 	GetManifest(ctx context.Context, uri string) (Manifest, error)
+	// DeleteManifest removes a manifest object (used by version GC).
+	DeleteManifest(ctx context.Context, uri string) error
 }
 
 // Hydrate/Dehydrate request/response shapes exchanged with the sandbox

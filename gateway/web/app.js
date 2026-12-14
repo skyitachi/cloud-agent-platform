@@ -15,6 +15,8 @@ const state = {
   sessions: [],
   sessionId: null,
   sessionTitle: "新对话",
+  sessionRole: "editor",
+  sessionMembers: [],
   members: [],
   membersOpen: false,
   source: null,
@@ -39,6 +41,8 @@ const statusTextEl = $("status-text");
 const tenantSelect = $("tenant-select");
 const workspaceSelect = $("workspace-select");
 const workspaceModal = $("workspace-modal");
+const sessionMembersModal = $("session-members-modal");
+const loginModal = $("login-modal");
 const agentSelect = $("agent-select");
 const sessionListEl = $("session-list");
 const sessionCountEl = $("session-count");
@@ -98,7 +102,19 @@ function initials(name, email) {
 }
 
 function roleLabel(role) {
-  return { owner: "所有者", admin: "管理员", member: "成员", viewer: "只读" }[role] || role || "";
+  return {
+    owner: "所有者", admin: "管理员", member: "成员", viewer: "只读",
+    editor: "编辑者",
+  }[role] || role || "";
+}
+
+function updateComposerState() {
+  const tenantViewer = state.me?.role === "viewer";
+  const sessionViewer = state.sessionRole === "viewer";
+  const readOnly = tenantViewer || sessionViewer;
+  inputEl.disabled = readOnly;
+  sendEl.disabled = readOnly;
+  inputEl.placeholder = readOnly ? "只读成员无法发言" : "给 Agent 发消息…";
 }
 
 function formatTime(iso) {
@@ -171,6 +187,7 @@ async function api(path, options = {}) {
 async function loadMe() {
   state.me = await api("/api/v1/me");
   renderUser();
+  updateComposerState();
 }
 
 async function loadTenants() {
@@ -538,6 +555,10 @@ function makeTitle(text) {
 async function send() {
   const text = inputEl.value.trim();
   if (!text || state.busy) return;
+  if (state.me?.role === "viewer" || state.sessionRole === "viewer") {
+    toast("当前会话为只读权限");
+    return;
+  }
   if (!state.tenantId) {
     toast("请先选择工作区");
     return;
@@ -599,13 +620,17 @@ async function selectSession(id, opts = {}) {
   try {
     const data = await api("/api/v1/sessions/" + encodeURIComponent(id));
     const session = data.session || {};
+    state.sessionRole = data.role || (state.me?.role === "viewer" ? "viewer" : "editor");
+    updateComposerState();
     state.sessionTitle = session.title || "未命名会话";
     sessionTitleEl.textContent = state.sessionTitle;
     if (session.agent_id && state.agents.some((a) => a.agent_id === session.agent_id)) {
       state.agentId = session.agent_id;
       renderAgents();
     }
-    sessionSubEl.textContent = agentName(session.agent_id) + " · " + workspaceName(session.workspace_id) + " · " + tenantName();
+    sessionSubEl.textContent =
+      agentName(session.agent_id) + " · " + workspaceName(session.workspace_id) + " · " + tenantName() +
+      (state.sessionRole === "viewer" ? " · 只读" : "");
     clearMessages();
     const messages = data.messages || [];
     for (const m of messages) {
@@ -621,11 +646,11 @@ async function selectSession(id, opts = {}) {
     if (!opts.silent) closeSidebar();
     inputEl.focus();
   } catch (err) {
-    if (err.status === 404) {
+    if (err.status === 404 || err.status === 403) {
       state.sessionId = null;
       localStorage.removeItem("ccs_session_id");
       newChat();
-      toast("会话不存在或不属于当前工作区");
+      toast(err.status === 403 ? "没有权限访问该会话" : "会话不存在或不属于当前工作区");
     } else {
       toast("加载会话失败：" + err.message);
     }
@@ -636,6 +661,8 @@ function newChat(opts = {}) {
   closeSource();
   state.sessionId = null;
   state.currentTurnId = null;
+  state.sessionRole = state.me?.role === "viewer" ? "viewer" : "editor";
+  updateComposerState();
   state.sessionTitle = "新对话";
   localStorage.removeItem("ccs_session_id");
   clearMessages();
@@ -899,6 +926,135 @@ async function bindWorkspaceFeishu() {
   }
 }
 
+function openSessionShare() {
+  if (!state.sessionId) {
+    toast("请先选择或创建会话");
+    return;
+  }
+  sessionMembersModal.hidden = false;
+  $("session-members-sub").textContent =
+    (state.sessionTitle || "未命名会话") + " · 我的角色：" + roleLabel(state.sessionRole);
+  $("session-member-form").hidden = state.sessionRole !== "owner";
+  loadSessionMembers().catch((err) => toast("加载成员失败：" + err.message));
+}
+
+function closeSessionShare() {
+  sessionMembersModal.hidden = true;
+}
+
+async function loadSessionMembers() {
+  const data = await api(
+    "/api/v1/sessions/" + encodeURIComponent(state.sessionId) + "/members",
+  );
+  state.sessionMembers = data.members || [];
+  renderSessionMembers();
+}
+
+function renderSessionMembers() {
+  const list = $("session-members-list");
+  list.replaceChildren();
+  const meId = state.me?.user?.user_id;
+  if (state.sessionMembers.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "session-empty";
+    empty.textContent = "还没有共享成员";
+    list.appendChild(empty);
+    return;
+  }
+  for (const m of state.sessionMembers) {
+    const row = document.createElement("div");
+    row.className = "member-row";
+    const avatar = document.createElement("div");
+    avatar.className = "avatar";
+    avatar.style.width = "30px";
+    avatar.style.height = "30px";
+    avatar.style.fontSize = "11px";
+    avatar.textContent = initials(m.display_name, m.email);
+    const meta = document.createElement("div");
+    meta.className = "member-meta";
+    const name = document.createElement("strong");
+    name.textContent = m.display_name || m.email || m.user_id;
+    const email = document.createElement("span");
+    email.textContent = m.email || m.user_id;
+    meta.append(name, email);
+    row.append(avatar, meta);
+
+    if (state.sessionRole === "owner") {
+      const select = document.createElement("select");
+      for (const role of ["owner", "editor", "viewer"]) {
+        const opt = document.createElement("option");
+        opt.value = role;
+        opt.textContent = roleLabel(role);
+        if (role === m.role) opt.selected = true;
+        select.appendChild(opt);
+      }
+      select.addEventListener("change", () => updateSessionMemberRole(m, select.value));
+      row.appendChild(select);
+      if (m.user_id !== meId) {
+        const remove = document.createElement("button");
+        remove.type = "button";
+        remove.className = "member-remove";
+        remove.textContent = "移除";
+        remove.addEventListener("click", () => removeSessionMember(m));
+        row.appendChild(remove);
+      }
+    } else {
+      const badge = document.createElement("span");
+      badge.className = "role-badge role-" + m.role;
+      badge.textContent = roleLabel(m.role);
+      row.appendChild(badge);
+    }
+    list.appendChild(row);
+  }
+}
+
+async function addSessionMember(event) {
+  event.preventDefault();
+  const email = $("session-member-email").value.trim();
+  const role = $("session-member-role").value;
+  if (!email) return;
+  try {
+    await api("/api/v1/sessions/" + encodeURIComponent(state.sessionId) + "/members", {
+      method: "POST",
+      body: JSON.stringify({ email, role }),
+    });
+    $("session-member-email").value = "";
+    toast("已添加会话成员");
+    await loadSessionMembers();
+  } catch (err) {
+    toast("添加失败：" + err.message);
+  }
+}
+
+async function updateSessionMemberRole(member, role) {
+  try {
+    await api("/api/v1/sessions/" + encodeURIComponent(state.sessionId) + "/members", {
+      method: "POST",
+      body: JSON.stringify({ user_id: member.user_id, role }),
+    });
+    toast("会话角色已更新");
+    await loadSessionMembers();
+  } catch (err) {
+    toast("更新失败：" + err.message);
+    await loadSessionMembers().catch(() => {});
+  }
+}
+
+async function removeSessionMember(member) {
+  if (!confirm("确定移除 " + (member.display_name || member.email || member.user_id) + "？")) return;
+  try {
+    await api(
+      "/api/v1/sessions/" + encodeURIComponent(state.sessionId) + "/members/" +
+        encodeURIComponent(member.user_id),
+      { method: "DELETE" },
+    );
+    toast("已移除会话成员");
+    await loadSessionMembers();
+  } catch (err) {
+    toast("移除失败：" + err.message);
+  }
+}
+
 function openMembers() {
   if (!state.tenantId) return;
   membersModal.hidden = false;
@@ -951,12 +1107,18 @@ function renderMembers() {
         select.appendChild(opt);
       }
       select.addEventListener("change", () => updateRole(m, select.value));
+      const makeKey = document.createElement("button");
+      makeKey.type = "button";
+      makeKey.className = "member-key-btn";
+      makeKey.textContent = "Key";
+      makeKey.title = "为该成员生成个人 API Key";
+      makeKey.addEventListener("click", () => createMemberKey(m));
       const remove = document.createElement("button");
       remove.type = "button";
       remove.className = "member-remove";
       remove.textContent = "移除";
       remove.addEventListener("click", () => removeMember(m));
-      row.append(select, remove);
+      row.append(select, makeKey, remove);
     } else {
       const badge = document.createElement("span");
       badge.className = "role-badge role-" + m.role;
@@ -1036,6 +1198,52 @@ async function bindFeishu() {
   }
 }
 
+async function createMemberKey(member) {
+  try {
+    const data = await api(
+      "/api/v1/tenants/" + encodeURIComponent(state.tenantId) + "/members/" +
+        encodeURIComponent(member.user_id) + "/keys",
+      { method: "POST", body: JSON.stringify({ name: "web" }) },
+    );
+    const box = $("member-key");
+    box.hidden = false;
+    box.innerHTML =
+      "<span>" + escapeHTML(member.display_name || member.email || member.user_id) +
+      " 的 API Key：</span><code>" + escapeHTML(data.api_key) + "</code>";
+    try {
+      await navigator.clipboard.writeText(data.api_key);
+      toast("成员 API Key 已复制");
+    } catch {
+      toast("成员 API Key 已生成");
+    }
+  } catch (err) {
+    toast("生成失败：" + err.message);
+  }
+}
+
+function openLoginModal() {
+  loginModal.hidden = false;
+  $("login-key").focus();
+}
+
+function closeLoginModal() {
+  loginModal.hidden = true;
+}
+
+function submitLogin(event) {
+  event.preventDefault();
+  const key = $("login-key").value.trim();
+  if (!key) return;
+  document.cookie =
+    "ccs_api_key=" + encodeURIComponent(key) + "; path=/; max-age=2592000; SameSite=Lax";
+  location.reload();
+}
+
+function logoutKey() {
+  document.cookie = "ccs_api_key=; path=/; max-age=0; SameSite=Lax";
+  location.reload();
+}
+
 /* ---------------- theme / layout ---------------- */
 
 function effectiveTheme() {
@@ -1093,6 +1301,12 @@ function bind() {
   workspaceSelect.addEventListener("change", () => switchWorkspace(workspaceSelect.value));
   $("new-workspace-btn").addEventListener("click", createWorkspace);
   $("workspace-files-btn").addEventListener("click", openWorkspaceModal);
+  $("session-share-btn").addEventListener("click", openSessionShare);
+  $("session-members-close").addEventListener("click", closeSessionShare);
+  sessionMembersModal.addEventListener("click", (e) => {
+    if (e.target === sessionMembersModal) closeSessionShare();
+  });
+  $("session-member-form").addEventListener("submit", addSessionMember);
   $("workspace-modal-close").addEventListener("click", closeWorkspaceModal);
   workspaceModal.addEventListener("click", (e) => {
     if (e.target === workspaceModal) closeWorkspaceModal();
@@ -1100,6 +1314,13 @@ function bind() {
   $("ws-feishu-bind").addEventListener("click", bindWorkspaceFeishu);
   $("ws-upload").addEventListener("change", uploadWorkspaceFile);
   agentSelect.addEventListener("change", () => switchAgent(agentSelect.value));
+  $("login-btn").addEventListener("click", openLoginModal);
+  $("login-close").addEventListener("click", closeLoginModal);
+  loginModal.addEventListener("click", (e) => {
+    if (e.target === loginModal) closeLoginModal();
+  });
+  $("login-form").addEventListener("submit", submitLogin);
+  $("logout-btn").addEventListener("click", logoutKey);
   $("members-btn").addEventListener("click", openMembers);
   $("members-close").addEventListener("click", closeMembers);
   membersModal.addEventListener("click", (e) => {
@@ -1138,6 +1359,9 @@ async function init() {
   } catch (err) {
     addSystem("初始化失败：" + err.message, "error");
     setStatus("错误", "error");
+    if (/unauthorized|401/i.test(err.message)) {
+      openLoginModal();
+    }
   }
   inputEl.focus();
 }

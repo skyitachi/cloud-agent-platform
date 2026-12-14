@@ -207,6 +207,18 @@ func (b *Bot) handleMessage(ev *larkim.P2MessageReceiveV1) {
 		b.reply(msg, "创建会话失败，请稍后重试。")
 		return
 	}
+	// Shared chat: every participating tenant member gets editor access on
+	// first message; explicit session viewers stay read-only.
+	if sessRole, err := b.dir.GetSessionMemberRole(ctx, link.TenantID, sessionID, link.UserID); err != nil {
+		if err := b.dir.UpsertSessionMember(ctx, contracts.SessionMember{
+			TenantID: link.TenantID, SessionID: sessionID, UserID: link.UserID, Role: "editor",
+		}); err != nil {
+			log.Printf("feishu: add session member: %v", err)
+		}
+	} else if sessRole == "viewer" {
+		b.reply(msg, "你在当前会话中是只读成员，不能发言。")
+		return
+	}
 
 	// 7. Run the turn and reply with the assistant text.
 	reply, err := b.runTurn(ctx, link.TenantID, link.UserID, sessionID, messageID, text)
@@ -388,6 +400,11 @@ func (b *Bot) createSessionBinding(ctx context.Context, tenantID, userID, agentI
 		UpdatedAt:   now,
 	}
 	if err := b.store.CreateSession(ctx, sess); err != nil {
+		return "", err
+	}
+	if err := b.dir.UpsertSessionMember(ctx, contracts.SessionMember{
+		TenantID: tenantID, SessionID: sess.ID, UserID: userID, Role: "owner",
+	}); err != nil {
 		return "", err
 	}
 	if err := b.dir.SetChannelBinding(ctx, contracts.ChannelBinding{

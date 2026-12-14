@@ -15,6 +15,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	agentsandbox "sigs.k8s.io/agent-sandbox/clients/go/sandbox"
@@ -63,6 +64,26 @@ type Manager struct {
 	store  store.Store
 	broker broker.Broker
 	cfg    Config
+
+	queueMu sync.Mutex
+	queues  map[string]chan struct{}
+}
+
+// workspaceSem returns a 1-slot semaphore that serializes turns for one
+// workspace within this gateway process; PostgreSQL workspace_leases still
+// protect across replicas.
+func (m *Manager) workspaceSem(workspaceID string) chan struct{} {
+	m.queueMu.Lock()
+	defer m.queueMu.Unlock()
+	if m.queues == nil {
+		m.queues = map[string]chan struct{}{}
+	}
+	ch, ok := m.queues[workspaceID]
+	if !ok {
+		ch = make(chan struct{}, 1)
+		m.queues[workspaceID] = ch
+	}
+	return ch
 }
 
 func New(client *agentsandbox.Client, st store.Store, br broker.Broker, cfg Config) *Manager {
@@ -94,10 +115,6 @@ func (m *Manager) runTurn(tenantID, sessionID, turnID string) {
 		log.Printf("[sandbox] turn %s: %v", turnID, err)
 		return
 	}
-	if err := m.store.UpdateTurnStatus(ctx, tenantID, turnID, contracts.TurnRunning, nil); err != nil {
-		log.Printf("[sandbox] turn %s mark running: %v", turnID, err)
-	}
-
 	sess, err := m.store.GetSession(ctx, tenantID, sessionID)
 	if err != nil {
 		m.fail(tenantID, sessionID, turnID, "get session: "+err.Error())
@@ -117,19 +134,64 @@ func (m *Manager) runTurn(tenantID, sessionID, turnID string) {
 		}
 	}
 
-	lease, err := m.store.AcquireWorkspaceLease(ctx, contracts.WorkspaceLease{
-		WorkspaceID: workspaceID,
-		TenantID:    tenantID,
-		HolderID:    m.cfg.HolderID,
-		SessionID:   sessionID,
-		TurnID:      turnID,
-		ExpiresAt:   time.Now().UTC().Add(m.cfg.TurnTimeout + 2*time.Minute),
-	})
-	if errors.Is(err, store.ErrConflict) {
-		m.fail(tenantID, sessionID, turnID, "workspace is busy with another turn")
-		return
+	// FIFO-ish in-process queue per workspace: a turn stays queued until the
+	// previous turn on this workspace has committed and released its lease.
+	sem := m.workspaceSem(workspaceID)
+	for {
+		select {
+		case sem <- struct{}{}:
+			goto acquired
+		case <-time.After(500 * time.Millisecond):
+			if t, err := m.store.GetTurn(ctx, tenantID, turnID); err == nil {
+				if t.Status == contracts.TurnCanceled || t.Status == contracts.TurnFailed || t.Status == contracts.TurnDone {
+					return
+				}
+			}
+		case <-ctx.Done():
+			cctx, ccancel := context.WithTimeout(context.Background(), 3*time.Second)
+			t, err := m.store.GetTurn(cctx, tenantID, turnID)
+			ccancel()
+			if err == nil && (t.Status == contracts.TurnCanceled || t.Status == contracts.TurnFailed || t.Status == contracts.TurnDone) {
+				return
+			}
+			m.fail(tenantID, sessionID, turnID, "timed out waiting for workspace queue")
+			return
+		}
 	}
-	if err != nil {
+acquired:
+	defer func() { <-sem }()
+
+	var lease contracts.WorkspaceLease
+	for {
+		if t, err := m.store.GetTurn(ctx, tenantID, turnID); err == nil {
+			if t.Status == contracts.TurnCanceled || t.Status == contracts.TurnFailed || t.Status == contracts.TurnDone {
+				return
+			}
+		}
+		l, err := m.store.AcquireWorkspaceLease(ctx, contracts.WorkspaceLease{
+			WorkspaceID: workspaceID,
+			TenantID:    tenantID,
+			HolderID:    m.cfg.HolderID,
+			SessionID:   sessionID,
+			TurnID:      turnID,
+			ExpiresAt:   time.Now().UTC().Add(m.cfg.TurnTimeout + 2*time.Minute),
+		})
+		if err == nil {
+			lease = l
+			break
+		}
+		if errors.Is(err, store.ErrConflict) {
+			select {
+			case <-ctx.Done():
+				if t, gerr := m.store.GetTurn(context.Background(), tenantID, turnID); gerr == nil && t.Status == contracts.TurnCanceled {
+					return
+				}
+				m.fail(tenantID, sessionID, turnID, "timed out waiting for workspace lease")
+				return
+			case <-time.After(500 * time.Millisecond):
+				continue
+			}
+		}
 		m.fail(tenantID, sessionID, turnID, "acquire workspace lease: "+err.Error())
 		return
 	}
@@ -138,6 +200,16 @@ func (m *Manager) runTurn(tenantID, sessionID, turnID string) {
 		defer rcancel()
 		_ = m.store.ReleaseWorkspaceLease(rctx, workspaceID, lease.FencingToken)
 	}()
+
+	started, err := m.store.MarkTurnRunning(ctx, tenantID, turnID)
+	if err != nil {
+		m.fail(tenantID, sessionID, turnID, "mark turn running: "+err.Error())
+		return
+	}
+	if !started {
+		log.Printf("[sandbox] turn %s was canceled before it started", turnID)
+		return
+	}
 
 	expectedWS, expectedCP, err := m.restore(ctx, sess, workspaceID, turnID)
 	if err != nil {
@@ -208,7 +280,7 @@ func (m *Manager) runTurn(tenantID, sessionID, turnID string) {
 		return
 	}
 	if err := m.workspaceCommit(ctx, sb, sess, workspaceID, turnID,
-		outcome.assistantMessageID, expectedWS, expectedCP, lease.FencingToken); err != nil {
+		outcome.assistantMessageID, outcome.nativeID, expectedWS, expectedCP, lease.FencingToken); err != nil {
 		m.fail(tenantID, sessionID, turnID, "snapshot: "+err.Error())
 	}
 }
@@ -241,6 +313,14 @@ func (m *Manager) turnRequest(ctx context.Context, tenantID, sessionID, turnID s
 		AgentHome:   "/agent-home",
 		Model:       m.cfg.Model,
 		MaxTurns:    30,
+	}
+	if ver, err := m.store.GetSessionVersion(ctx, tenantID, sessionID); err == nil &&
+		ver.NativeID != "" && (ver.NativeHarness == "" || ver.NativeHarness == m.cfg.Harness) {
+		req.Resume = &contracts.ResumeState{
+			HarnessType:   m.cfg.Harness,
+			NativeID:      ver.NativeID,
+			HeadMessageID: ver.HeadMessageID,
+		}
 	}
 	if m.cfg.LLMBaseURL != "" && m.cfg.Issuer != nil {
 		token, err := m.cfg.Issuer.Issue(llmproxy.Claims{
@@ -423,7 +503,7 @@ func (m *Manager) dehydrateWorkspaceCAS(ctx context.Context, sb *agentsandbox.Sa
 // workspaceCommit dehydrates the workspace to CAS, materializes the session
 // transcript inside the workspace projection, snapshots /agent-home, and
 // advances the workspace + session versions in one PG transaction.
-func (m *Manager) workspaceCommit(ctx context.Context, sb *agentsandbox.Sandbox, sess contracts.Session, workspaceID, turnID, assistantMessageID string, expectedWS, expectedCP, fencingToken int64) error {
+func (m *Manager) workspaceCommit(ctx context.Context, sb *agentsandbox.Sandbox, sess contracts.Session, workspaceID, turnID, assistantMessageID, nativeID string, expectedWS, expectedCP, fencingToken int64) error {
 	dehy, err := m.dehydrateWorkspaceCAS(ctx, sb, sess, workspaceID, turnID)
 	if err != nil {
 		return err
@@ -525,6 +605,8 @@ func (m *Manager) workspaceCommit(ctx context.Context, sb *agentsandbox.Sandbox,
 		WorkspaceSizeBytes:        sizeBytes,
 		WorkspaceFileCount:        fileCount,
 		WorkspaceFencingToken:     fencingToken,
+		NativeID:                  nativeID,
+		NativeHarness:             m.cfg.Harness,
 	})
 }
 
@@ -713,11 +795,13 @@ type turnOutcome struct {
 	terminal           string
 	text               string
 	assistantMessageID string
+	nativeID           string
 }
 
 func (m *Manager) consume(ctx context.Context, tenantID, sessionID, turnID, stdout string) turnOutcome {
 	var text strings.Builder
 	terminal := ""
+	outNativeID := ""
 
 	for _, line := range strings.Split(stdout, "\n") {
 		line = strings.TrimSpace(line)
@@ -740,6 +824,9 @@ func (m *Manager) consume(ctx context.Context, tenantID, sessionID, turnID, stdo
 			text.WriteString(d.Text)
 		case contracts.EventTurnCompleted:
 			terminal = "done"
+			if d.NativeID != "" {
+				outNativeID = d.NativeID
+			}
 			if text.Len() == 0 && d.Result != "" {
 				text.WriteString(d.Result)
 			}
@@ -759,7 +846,7 @@ func (m *Manager) consume(ctx context.Context, tenantID, sessionID, turnID, stdo
 	}
 
 	now := time.Now().UTC()
-	out := turnOutcome{terminal: terminal, text: text.String()}
+	out := turnOutcome{terminal: terminal, text: text.String(), nativeID: outNativeID}
 	switch terminal {
 	case "done":
 		if text.Len() > 0 {

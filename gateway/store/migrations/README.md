@@ -16,6 +16,12 @@ the P0 minimal set:
 - tenants, users, agents, sessions, turns, messages, events
 - snapshots + session_versions (dual-snapshot atomic pointer)
 - session_leases (P0: one active Pod per session)
+- 0002_orgs: tenant_members, identity_links, channel_bindings
+- 0003_identity_codes: one-time Feishu identity binding codes
+- 0004_workspaces: persistent workspaces, workspace_snapshots, workspace_leases, channel_workspace_bindings, workspace_binding_codes
+- 0005_session_members: shared-session RBAC (owner/editor/viewer)
+- 0006_native_resume: harness-native session id / resume state
+- 0007_user_api_keys: personal API keys for Web/API login
 
 Later migrations will add:
 

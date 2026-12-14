@@ -36,9 +36,20 @@ type Authenticator interface {
 // ErrUnauthorized is returned for a missing or invalid key.
 var ErrUnauthorized = errors.New("auth: unauthorized")
 
-// StaticAPIKeys is a fixed set of keys loaded from configuration.
+// Resolver resolves an API key not present in the static configuration (for
+// example a personal key stored in PostgreSQL).
+type Resolver func(ctx context.Context, key string) (Principal, bool)
+
+// StaticAPIKeys is a fixed set of keys loaded from configuration, optionally
+// backed by a dynamic Resolver.
 type StaticAPIKeys struct {
-	entries []KeyEntry
+	entries  []KeyEntry
+	resolver Resolver
+}
+
+// SetResolver installs a fallback resolver for personal API keys.
+func (a *StaticAPIKeys) SetResolver(r Resolver) {
+	a.resolver = r
 }
 
 // NewStaticAPIKeys validates and builds an authenticator. Empty entries are
@@ -106,10 +117,15 @@ func (a *StaticAPIKeys) Authenticate(r *http.Request) (Principal, error) {
 			match = &a.entries[i]
 		}
 	}
-	if match == nil {
-		return Principal{}, ErrUnauthorized
+	if match != nil {
+		return Principal{TenantID: match.TenantID, UserID: match.UserID, Role: match.Role}, nil
 	}
-	return Principal{TenantID: match.TenantID, UserID: match.UserID, Role: match.Role}, nil
+	if a.resolver != nil {
+		if p, ok := a.resolver(r.Context(), key); ok {
+			return p, nil
+		}
+	}
+	return Principal{}, ErrUnauthorized
 }
 
 type principalKey struct{}

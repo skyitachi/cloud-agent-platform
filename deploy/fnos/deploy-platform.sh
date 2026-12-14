@@ -96,6 +96,9 @@ echo "==> database init configmap"
   --from-file=0002_seed.sql="$MAN/0002_seed.sql" \
   --from-file=0003_identity_codes.sql="$MAN/0003_identity_codes.sql" \
   --from-file=0004_workspaces.sql="$MAN/0004_workspaces.sql" \
+  --from-file=0005_session_members.sql="$MAN/0005_session_members.sql" \
+  --from-file=0006_native_resume.sql="$MAN/0006_native_resume.sql" \
+  --from-file=0007_user_api_keys.sql="$MAN/0007_user_api_keys.sql" \
   --dry-run=client -o yaml | "${KC[@]}" apply -f -
 
 WORK="$(mktemp -d)"
@@ -155,6 +158,12 @@ echo "==> migrations (idempotent; also covers existing databases)"
   psql -U cloud -d cloud_agent -v ON_ERROR_STOP=1 < "$MAN/0003_identity_codes.sql"
 "${KC[@]}" -n default exec -i deploy/ccs-postgres -- \
   psql -U cloud -d cloud_agent -v ON_ERROR_STOP=1 < "$MAN/0004_workspaces.sql"
+"${KC[@]}" -n default exec -i deploy/ccs-postgres -- \
+  psql -U cloud -d cloud_agent -v ON_ERROR_STOP=1 < "$MAN/0005_session_members.sql"
+"${KC[@]}" -n default exec -i deploy/ccs-postgres -- \
+  psql -U cloud -d cloud_agent -v ON_ERROR_STOP=1 < "$MAN/0006_native_resume.sql"
+"${KC[@]}" -n default exec -i deploy/ccs-postgres -- \
+  psql -U cloud -d cloud_agent -v ON_ERROR_STOP=1 < "$MAN/0007_user_api_keys.sql"
 "${KC[@]}" -n default exec -i deploy/ccs-postgres -- \
   psql -U cloud -d cloud_agent -v ON_ERROR_STOP=1 < "$MAN/0002_seed.sql"
 

@@ -134,3 +134,25 @@ func TestMemoryLease(t *testing.T) {
 		t.Fatalf("GetLease after delete = %v, want ErrNotFound", err)
 	}
 }
+
+func TestMemoryNativeResumeState(t *testing.T) {
+	ctx := context.Background()
+	m := NewMemory()
+	seedSessionTurn(t, m)
+	commit := TurnCommit{
+		TenantID: "tenant_1", SessionID: "sess_1", TurnID: "turn_1",
+		Status:        contracts.TurnDone,
+		NativeID:      "native-123",
+		NativeHarness: "claude-agent-sdk",
+	}
+	if err := m.CommitTurn(ctx, commit); err != nil {
+		t.Fatalf("CommitTurn: %v", err)
+	}
+	v, err := m.GetSessionVersion(ctx, "tenant_1", "sess_1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v.NativeID != "native-123" || v.NativeHarness != "claude-agent-sdk" {
+		t.Fatalf("native state = %+v", v)
+	}
+}

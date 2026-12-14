@@ -120,15 +120,18 @@ func (a *API) listSessions(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "list sessions: "+err.Error())
 		return
 	}
-	if wid := strings.TrimSpace(r.URL.Query().Get("workspace_id")); wid != "" {
-		filtered := make([]contracts.Session, 0, len(sessions))
-		for _, s := range sessions {
-			if s.WorkspaceID == wid {
-				filtered = append(filtered, s)
-			}
+	wid := strings.TrimSpace(r.URL.Query().Get("workspace_id"))
+	filtered := make([]contracts.Session, 0, len(sessions))
+	for _, s := range sessions {
+		if wid != "" && s.WorkspaceID != wid {
+			continue
 		}
-		sessions = filtered
+		if a.sessionRoleForPrincipal(r, p, s) == "" {
+			continue
+		}
+		filtered = append(filtered, s)
 	}
+	sessions = filtered
 	if sessions == nil {
 		sessions = []contracts.Session{}
 	}

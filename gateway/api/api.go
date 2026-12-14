@@ -56,6 +56,10 @@ func (a *API) Handler() http.Handler {
 	mux.HandleFunc("PATCH /v1/tenants/{id}/members/{userId}", a.updateMember)
 	mux.HandleFunc("DELETE /v1/tenants/{id}/members/{userId}", a.removeMember)
 	mux.HandleFunc("GET /v1/agents", a.listAgents)
+	mux.HandleFunc("GET /v1/me/keys", a.listMyKeys)
+	mux.HandleFunc("POST /v1/me/keys", a.createMyKey)
+	mux.HandleFunc("DELETE /v1/me/keys/{id}", a.revokeMyKey)
+	mux.HandleFunc("POST /v1/tenants/{id}/members/{userId}/keys", a.createMemberKey)
 	mux.HandleFunc("POST /v1/identity/feishu/code", a.createFeishuCode)
 	mux.HandleFunc("GET /v1/workspaces", a.listWorkspaces)
 	mux.HandleFunc("POST /v1/workspaces", a.createWorkspace)
@@ -73,6 +77,9 @@ func (a *API) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/sessions/{id}/turns", a.submitTurn)
 	mux.HandleFunc("GET /v1/sessions/{id}/events", a.events)
 	mux.HandleFunc("POST /v1/sessions/{id}/interrupt", a.interrupt)
+	mux.HandleFunc("GET /v1/sessions/{id}/members", a.listSessionMembers)
+	mux.HandleFunc("POST /v1/sessions/{id}/members", a.addSessionMember)
+	mux.HandleFunc("DELETE /v1/sessions/{id}/members/{userId}", a.removeSessionMember)
 	return mux
 }
 
@@ -138,44 +145,36 @@ func (a *API) createSession(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "create session: "+err.Error())
 		return
 	}
+	if a.Directory != nil {
+		if err := a.Directory.UpsertSessionMember(r.Context(), contracts.SessionMember{
+			TenantID: p.TenantID, SessionID: s.ID, UserID: p.UserID, Role: "owner",
+		}); err != nil {
+			writeErr(w, http.StatusInternalServerError, "init session member: "+err.Error())
+			return
+		}
+	}
 	writeJSON(w, http.StatusCreated, contracts.CreateSessionResponse{SessionID: s.ID, Status: s.Status, WorkspaceID: s.WorkspaceID})
 }
 
 func (a *API) getSession(w http.ResponseWriter, r *http.Request) {
-	p, ok := auth.PrincipalFrom(r.Context())
+	_, s, role, ok := a.sessionAccess(w, r, r.PathValue("id"), accessRead)
 	if !ok {
-		writeErr(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
-	id := r.PathValue("id")
-	s, err := a.Store.GetSession(r.Context(), p.TenantID, id)
-	if errors.Is(err, store.ErrNotFound) {
-		writeErr(w, http.StatusNotFound, "session not found")
-		return
-	}
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "get session: "+err.Error())
-		return
-	}
-	messages, err := a.Store.ListMessages(r.Context(), p.TenantID, id, 50)
+	messages, err := a.Store.ListMessages(r.Context(), s.TenantID, s.ID, 50)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "list messages: "+err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"session": s, "messages": messages})
+	writeJSON(w, http.StatusOK, map[string]any{"session": s, "messages": messages, "role": role})
 }
 
 func (a *API) submitTurn(w http.ResponseWriter, r *http.Request) {
-	p, ok := auth.PrincipalFrom(r.Context())
+	p, sess, _, ok := a.sessionAccess(w, r, r.PathValue("id"), accessWrite)
 	if !ok {
-		writeErr(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
-	if !canWrite(p.Role) {
-		writeErr(w, http.StatusForbidden, "read-only role")
-		return
-	}
-	id := r.PathValue("id")
+	id := sess.ID
 
 	var req contracts.SubmitTurnRequest
 	if err := decodeJSON(w, r, &req); err != nil {
@@ -185,20 +184,6 @@ func (a *API) submitTurn(w http.ResponseWriter, r *http.Request) {
 	if len(req.Message.Parts) == 0 {
 		writeErr(w, http.StatusBadRequest, "message.parts is required")
 		return
-	}
-	sess, err := a.Store.GetSession(r.Context(), p.TenantID, id)
-	if errors.Is(err, store.ErrNotFound) {
-		writeErr(w, http.StatusNotFound, "session not found")
-		return
-	} else if err != nil {
-		writeErr(w, http.StatusInternalServerError, "get session: "+err.Error())
-		return
-	}
-	if sess.WorkspaceID != "" {
-		if lease, err := a.Store.GetWorkspaceLease(r.Context(), sess.WorkspaceID); err == nil && lease.ExpiresAt.After(a.now()) {
-			writeErr(w, http.StatusConflict, "workspace is busy with another turn")
-			return
-		}
 	}
 	if _, err := a.Store.ActiveTurn(r.Context(), p.TenantID, id); err == nil {
 		writeErr(w, http.StatusConflict, "a turn is already active")
@@ -229,6 +214,7 @@ func (a *API) submitTurn(w http.ResponseWriter, r *http.Request) {
 		Kind: contracts.EventTurnQueued, Data: data,
 	}
 
+	var err error
 	ev, err = a.Store.SubmitTurn(r.Context(), turn, msg, ev)
 	switch {
 	case errors.Is(err, store.ErrConflict):
@@ -254,28 +240,18 @@ func (a *API) submitTurn(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) events(w http.ResponseWriter, r *http.Request) {
-	p, ok := auth.PrincipalFrom(r.Context())
+	_, sess, _, ok := a.sessionAccess(w, r, r.PathValue("id"), accessRead)
 	if !ok {
-		writeErr(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
-	id := r.PathValue("id")
-	sess, err := a.Store.GetSession(r.Context(), p.TenantID, id)
-	if errors.Is(err, store.ErrNotFound) {
-		writeErr(w, http.StatusNotFound, "session not found")
-		return
-	} else if err != nil {
-		writeErr(w, http.StatusInternalServerError, "get session: "+err.Error())
-		return
-	}
-	if sess.WorkspaceID != "" {
-		if lease, err := a.Store.GetWorkspaceLease(r.Context(), sess.WorkspaceID); err == nil && lease.ExpiresAt.After(a.now()) {
-			writeErr(w, http.StatusConflict, "workspace is busy with another turn")
-			return
-		}
-	}
+	id := sess.ID
 
 	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeErr(w, http.StatusInternalServerError, "streaming unsupported")
+		return
+	}
+
 	if !ok {
 		writeErr(w, http.StatusInternalServerError, "streaming unsupported")
 		return
@@ -301,7 +277,7 @@ func (a *API) events(w http.ResponseWriter, r *http.Request) {
 
 	// Replay committed history first, then attach to the live broker.
 	last := from
-	replayed, err := a.Store.ListEvents(r.Context(), p.TenantID, id, from, 1000)
+	replayed, err := a.Store.ListEvents(r.Context(), sess.TenantID, id, from, 1000)
 	if err == nil {
 		for _, ev := range replayed {
 			writeSSE(w, ev)
@@ -337,16 +313,11 @@ func (a *API) events(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) interrupt(w http.ResponseWriter, r *http.Request) {
-	p, ok := auth.PrincipalFrom(r.Context())
+	p, sess, _, ok := a.sessionAccess(w, r, r.PathValue("id"), accessWrite)
 	if !ok {
-		writeErr(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
-	if !canWrite(p.Role) {
-		writeErr(w, http.StatusForbidden, "read-only role")
-		return
-	}
-	id := r.PathValue("id")
+	id := sess.ID
 
 	turn, err := a.Store.ActiveTurn(r.Context(), p.TenantID, id)
 	if errors.Is(err, store.ErrNotFound) {

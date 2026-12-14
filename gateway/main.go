@@ -12,6 +12,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -68,6 +70,9 @@ func main() {
 	snapshotDir := flag.String("snapshot-dir", "/tmp/ccs-snapshots", "local snapshot store directory")
 	workspaceDir := flag.String("workspace-dir", "", "local workspace CAS directory (default: <snapshot-dir>/workspaces)")
 	workspaceURL := flag.String("workspace-url", "http://ccs-gateway.default.svc:8080", "gateway base URL reachable from sandbox runtime for workspace sync")
+	workspaceGCInterval := flag.Duration("workspace-gc-interval", 10*time.Minute, "workspace snapshot/blob GC interval; 0 disables")
+	workspaceKeepVersions := flag.Int("workspace-keep-versions", 20, "number of recent workspace manifest versions to keep")
+	workspaceGCMinAge := flag.Duration("workspace-gc-min-age", time.Hour, "minimum blob age before GC sweeps it")
 	model := flag.String("model", strings.TrimSpace(os.Getenv("ANTHROPIC_DEFAULT_SONNET_MODEL")), "model sent to the runtime; empty uses the harness default")
 	flag.Parse()
 
@@ -226,6 +231,20 @@ func main() {
 	if authenticator, err := auth.FromEnv(); err != nil {
 		log.Printf("session API disabled: %v", err)
 	} else {
+		authenticator.SetResolver(func(ctx context.Context, raw string) (auth.Principal, bool) {
+			sum := sha256.Sum256([]byte(raw))
+			hash := hex.EncodeToString(sum[:])
+			key, err := directoryStore.LookupUserAPIKey(ctx, hash)
+			if err != nil {
+				return auth.Principal{}, false
+			}
+			role, err := directoryStore.GetMembership(ctx, key.TenantID, key.UserID)
+			if err != nil {
+				return auth.Principal{}, false
+			}
+			_ = directoryStore.TouchUserAPIKey(ctx, key.ID)
+			return auth.Principal{TenantID: key.TenantID, UserID: key.UserID, Role: role}, true
+		})
 		sapi := sessionapi.New(sessionStore, sessionBroker)
 		sapi.Dispatcher = manager
 		sapi.Directory = directoryStore
@@ -254,6 +273,19 @@ func main() {
 	}
 
 	go storeReaper(api.store)
+	if *workspaceGCInterval > 0 {
+		go func() {
+			ticker := time.NewTicker(*workspaceGCInterval)
+			defer ticker.Stop()
+			for range ticker.C {
+				gctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+				if err := runWorkspaceGC(gctx, sessionStore, workspaceStore, *workspaceKeepVersions, *workspaceGCMinAge); err != nil {
+					log.Printf("workspace gc: %v", err)
+				}
+				cancel()
+			}
+		}()
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()

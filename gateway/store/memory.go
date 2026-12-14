@@ -385,6 +385,10 @@ func (m *Memory) CommitTurn(_ context.Context, c TurnCommit) error {
 	} else if len(c.Messages) > 0 {
 		cur.HeadMessageID = c.Messages[len(c.Messages)-1].ID
 	}
+	if c.NativeID != "" {
+		cur.NativeID = c.NativeID
+		cur.NativeHarness = c.NativeHarness
+	}
 	cur.UpdatedAt = time.Now().UTC()
 	m.versions[k] = cur
 
@@ -836,4 +840,50 @@ func (m *Memory) RecoverStaleState(_ context.Context) (int, error) {
 		delete(m.leases, k)
 	}
 	return n, nil
+}
+
+func (m *Memory) MarkTurnRunning(_ context.Context, tenantID, turnID string) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k := key(tenantID, turnID)
+	t, ok := m.turns[k]
+	if !ok {
+		return false, ErrNotFound
+	}
+	if t.Status != contracts.TurnQueued {
+		return false, nil
+	}
+	t.Status = contracts.TurnRunning
+	m.turns[k] = t
+	return true, nil
+}
+
+func (m *Memory) ListAllWorkspaces(_ context.Context) ([]contracts.Workspace, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]contracts.Workspace, 0, len(m.workspaces))
+	for _, w := range m.workspaces {
+		out = append(out, w)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
+	return out, nil
+}
+
+func (m *Memory) PruneWorkspaceSnapshots(_ context.Context, tenantID, workspaceID string, keep int) ([]contracts.WorkspaceSnapshot, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if keep <= 0 {
+		keep = 20
+	}
+	k := key(tenantID, workspaceID)
+	list := m.workspaceSnaps[k]
+	sort.Slice(list, func(i, j int) bool { return list[i].Version > list[j].Version })
+	if len(list) <= keep {
+		return nil, nil
+	}
+	deleted := append([]contracts.WorkspaceSnapshot(nil), list[keep:]...)
+	kept := append([]contracts.WorkspaceSnapshot(nil), list[:keep]...)
+	sort.Slice(kept, func(i, j int) bool { return kept[i].Version < kept[j].Version })
+	m.workspaceSnaps[k] = kept
+	return deleted, nil
 }

@@ -40,6 +40,8 @@ type SessionVersion struct {
 	HeadMessageID        string
 	WorkspaceVersion     int64
 	CheckpointVersion    int64
+	NativeID             string
+	NativeHarness        string
 	UpdatedAt            time.Time
 }
 
@@ -77,6 +79,10 @@ type TurnCommit struct {
 	ExpectedWorkspaceVersion  int64
 	ExpectedCheckpointVersion int64
 
+	// Harness-native resume state reported by the turn's terminal event.
+	NativeID      string
+	NativeHarness string
+
 	// New workspace-entity commit path. When WorkspaceID is set, the
 	// transaction advances workspaces.current_version atomically instead of
 	// the legacy session_versions.workspace_* pointer.
@@ -97,6 +103,9 @@ type Store interface {
 	CreateTurn(ctx context.Context, t contracts.Turn) error
 	GetTurn(ctx context.Context, tenantID, turnID string) (contracts.Turn, error)
 	UpdateTurnStatus(ctx context.Context, tenantID, turnID string, status contracts.TurnStatus, finishedAt *time.Time) error
+	// MarkTurnRunning atomically moves a queued turn to running. It returns
+	// false when the turn was already canceled/finished and must not run.
+	MarkTurnRunning(ctx context.Context, tenantID, turnID string) (bool, error)
 	ActiveTurn(ctx context.Context, tenantID, sessionID string) (contracts.Turn, error)
 
 	// SubmitTurn atomically creates a queued turn, its user message, and its
@@ -133,6 +142,8 @@ type Store interface {
 
 	GetWorkspaceSnapshot(ctx context.Context, tenantID, snapshotID string) (contracts.WorkspaceSnapshot, error)
 	ListWorkspaceSnapshots(ctx context.Context, tenantID, workspaceID string, limit int) ([]contracts.WorkspaceSnapshot, error)
+	ListAllWorkspaces(ctx context.Context) ([]contracts.Workspace, error)
+	PruneWorkspaceSnapshots(ctx context.Context, tenantID, workspaceID string, keep int) ([]contracts.WorkspaceSnapshot, error)
 	CommitWorkspaceVersion(ctx context.Context, c contracts.WorkspaceVersionCommit) error
 
 	AcquireWorkspaceLease(ctx context.Context, l contracts.WorkspaceLease) (contracts.WorkspaceLease, error)

@@ -142,8 +142,12 @@ func (a *API) getWorkspace(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) updateWorkspace(w http.ResponseWriter, r *http.Request) {
-	_, ws, ok := a.workspaceAccess(w, r, true)
+	p, ws, ok := a.workspaceAccess(w, r, true)
 	if !ok {
+		return
+	}
+	if !a.canManageWorkspace(p, ws) {
+		writeErr(w, http.StatusForbidden, "only the owner, admin or workspace owner can edit")
 		return
 	}
 	var req workspaceRequest
@@ -166,7 +170,7 @@ func (a *API) deleteWorkspace(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if !canManage(p.Role) && ws.OwnerID != p.UserID {
+	if !a.canManageWorkspace(p, ws) {
 		writeErr(w, http.StatusForbidden, "only the owner, admin or workspace owner can delete")
 		return
 	}
