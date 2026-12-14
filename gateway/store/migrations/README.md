@@ -22,6 +22,7 @@ the P0 minimal set:
 - 0005_session_members: shared-session RBAC (owner/editor/viewer)
 - 0006_native_resume: harness-native session id / resume state
 - 0007_user_api_keys: personal API keys for Web/API login
+- 0008_skills: tenant-scoped skills and immutable skill versions
 
 Later migrations will add:
 

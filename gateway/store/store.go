@@ -154,6 +154,17 @@ type Store interface {
 	// RecoverStaleState clears in-flight turn/lease state left behind by a
 	// previous gateway process (P0 single-replica deployments).
 	RecoverStaleState(ctx context.Context) (int, error)
+
+	// Agents.
+	GetAgent(ctx context.Context, tenantID, agentID string) (contracts.Agent, error)
+
+	// Skills.
+	CreateSkill(ctx context.Context, skill contracts.Skill, version contracts.SkillVersion) error
+	GetSkill(ctx context.Context, tenantID, skillID string) (contracts.Skill, error)
+	ListSkills(ctx context.Context, tenantID string) ([]contracts.Skill, error)
+	GetSkillVersion(ctx context.Context, tenantID, skillID string, version int64) (contracts.SkillVersion, error)
+	AddSkillVersion(ctx context.Context, tenantID, skillID, description string, version contracts.SkillVersion) (contracts.Skill, error)
+	DeleteSkill(ctx context.Context, tenantID, skillID string) error
 }
 
 func key(tenantID, sessionID string) string { return tenantID + "/" + sessionID }

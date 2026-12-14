@@ -57,6 +57,7 @@ cp "$ROOT/gateway/store/migrations/0004_workspaces.sql" "$DIST/manifests/0004_wo
 cp "$ROOT/gateway/store/migrations/0005_session_members.sql" "$DIST/manifests/0005_session_members.sql"
 cp "$ROOT/gateway/store/migrations/0006_native_resume.sql" "$DIST/manifests/0006_native_resume.sql"
 cp "$ROOT/gateway/store/migrations/0007_user_api_keys.sql" "$DIST/manifests/0007_user_api_keys.sql"
+cp "$ROOT/gateway/store/migrations/0008_skills.sql" "$DIST/manifests/0008_skills.sql"
 cp "$HERE/manifests/0002_seed.sql" "$DIST/manifests/0002_seed.sql"
 cp "$HERE/manifests/gateway-nodeport.yaml" "$DIST/manifests/gateway-nodeport.yaml"
 

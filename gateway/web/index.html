@@ -62,6 +62,9 @@
           </div>
         </div>
         <div class="footer-actions">
+          <button class="icon-btn" id="skills-btn" title="Skills" aria-label="Skills">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v16H6.5A2.5 2.5 0 0 0 4 21.5Z"/><path d="M4 5.5v16"/><path d="M8 7h8M8 11h6"/></svg>
+          </button>
           <button class="icon-btn" id="login-btn" title="登录 / API Key" aria-label="登录">
             <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="8" cy="15" r="4"/><path d="m11 12 8-8 2 2-2 2 2 2-3 3-2-2-2 2"/></svg>
           </button>
@@ -148,7 +151,10 @@
           上传文件
           <input id="ws-upload" type="file" hidden>
         </label>
-        <a class="ghost-link" id="ws-archive-link" href="#" download>导出全部 (.tar.gz)</a>
+        <span class="ws-toolbar-actions">
+          <button class="ghost-link link-btn" id="ws-fork-btn" type="button">复制工作区</button>
+          <a class="ghost-link" id="ws-archive-link" href="#" download>导出全部 (.tar.gz)</a>
+        </span>
       </div>
       <div class="file-list" id="ws-file-list"></div>
       <pre class="file-preview" id="ws-preview" hidden></pre>
@@ -228,6 +234,28 @@
         </div>
         <button id="logout-btn" type="button">清除 Key</button>
       </div>
+    </div>
+  </div>
+
+  <div class="modal" id="skills-modal" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="skills-title">
+      <header class="modal-head">
+        <div>
+          <h2 id="skills-title">Skills</h2>
+          <p class="muted">租户级技能，下一轮对话自动注入 Agent 系统提示</p>
+        </div>
+        <button class="icon-btn" id="skills-close" aria-label="关闭">✕</button>
+      </header>
+      <div class="members" id="skills-list"></div>
+      <form class="skill-form" id="skill-form">
+        <input id="skill-name" type="text" placeholder="Skill 名称" required>
+        <input id="skill-desc" type="text" placeholder="简介（可选）">
+        <textarea id="skill-instructions" rows="4" placeholder="Skill 指令 / instructions_md"></textarea>
+        <div class="skill-form-actions">
+          <button class="primary" type="submit" id="skill-save-btn">创建 Skill</button>
+          <button type="button" id="skill-cancel-btn" hidden>取消编辑</button>
+        </div>
+      </form>
     </div>
   </div>
 

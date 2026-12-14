@@ -428,6 +428,85 @@ func (a *API) uploadWorkspaceFile(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (a *API) forkWorkspace(w http.ResponseWriter, r *http.Request) {
+	p, src, ok := a.workspaceAccess(w, r, true)
+	if !ok {
+		return
+	}
+	if !a.requireWorkspaces(w) {
+		return
+	}
+	var req workspaceRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		name = src.Name + " copy"
+	}
+	id := "ws_" + store.NewID()[:16]
+	slug := strings.ToLower(strings.TrimSpace(req.Slug))
+	if slug == "" {
+		slug = "ws-" + strings.TrimPrefix(id, "ws_")[:8]
+	}
+	if !slugRe.MatchString(slug) {
+		writeErr(w, http.StatusBadRequest, "slug must match [a-z0-9][a-z0-9-]{0,62}")
+		return
+	}
+	now := a.now()
+	quota := src.QuotaBytes
+	if quota <= 0 {
+		quota = 2 << 30
+	}
+	dst := contracts.Workspace{
+		ID: id, TenantID: p.TenantID, OwnerID: p.UserID, Name: name, Slug: slug,
+		Status: "active", QuotaBytes: quota, CreatedAt: now, UpdatedAt: now,
+	}
+	if err := a.Store.CreateWorkspace(r.Context(), dst); err != nil {
+		if errors.Is(err, store.ErrConflict) {
+			writeErr(w, http.StatusConflict, "workspace slug already exists")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "create forked workspace: "+err.Error())
+		return
+	}
+	if src.CurrentVersion > 0 {
+		m, err := a.workspaceManifest(r, src)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "load source manifest: "+err.Error())
+			return
+		}
+		var sizeBytes int64
+		fileCount := 0
+		for _, e := range m.Entries {
+			if e.Type == "file" {
+				sizeBytes += e.Size
+				fileCount++
+			}
+		}
+		m.Version = 1
+		m.WorkspaceID = id
+		m.UpdatedAt = now
+		uri, err := a.Workspaces.PutManifest(r.Context(), p.TenantID, id, 1, m)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "copy manifest: "+err.Error())
+			return
+		}
+		if err := a.Store.CommitWorkspaceVersion(r.Context(), contracts.WorkspaceVersionCommit{
+			TenantID: p.TenantID, WorkspaceID: id, ExpectedVersion: 0,
+			ManifestURI: uri, SizeBytes: sizeBytes, FileCount: fileCount,
+		}); err != nil {
+			writeErr(w, http.StatusInternalServerError, "commit forked workspace: "+err.Error())
+			return
+		}
+	}
+	if ws, err := a.Store.GetWorkspace(r.Context(), p.TenantID, id); err == nil {
+		dst = ws
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"workspace": dst})
+}
+
 func (a *API) archiveWorkspace(w http.ResponseWriter, r *http.Request) {
 	_, ws, ok := a.workspaceAccess(w, r, false)
 	if !ok {

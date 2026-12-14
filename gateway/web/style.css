@@ -1281,3 +1281,55 @@ button {
 .member-key-btn:hover {
   text-decoration: underline;
 }
+
+.ws-toolbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.link-btn {
+  border: none;
+  background: transparent;
+  cursor: pointer;
+  padding: 0;
+  font: inherit;
+}
+
+.skill-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.skill-form input,
+.skill-form textarea {
+  width: 100%;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  padding: 9px 11px;
+  font-size: 13px;
+  resize: vertical;
+}
+
+.skill-form-actions {
+  display: flex;
+  gap: 8px;
+  justify-content: flex-end;
+}
+
+.skill-form-actions button {
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  border-radius: 10px;
+  padding: 8px 12px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.skill-form-actions .primary {
+  background: var(--accent);
+  border-color: transparent;
+  color: #fff;
+}

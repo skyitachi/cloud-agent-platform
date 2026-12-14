@@ -23,6 +23,9 @@ type Memory struct {
 	workspaces      map[string]contracts.Workspace
 	workspaceSnaps  map[string][]contracts.WorkspaceSnapshot
 	workspaceLeases map[string]contracts.WorkspaceLease
+	agents          map[string]contracts.Agent
+	skills          map[string]contracts.Skill
+	skillVersions   map[string][]contracts.SkillVersion
 }
 
 func NewMemory() *Memory {
@@ -37,6 +40,9 @@ func NewMemory() *Memory {
 		workspaces:      map[string]contracts.Workspace{},
 		workspaceSnaps:  map[string][]contracts.WorkspaceSnapshot{},
 		workspaceLeases: map[string]contracts.WorkspaceLease{},
+		agents:          map[string]contracts.Agent{},
+		skills:          map[string]contracts.Skill{},
+		skillVersions:   map[string][]contracts.SkillVersion{},
 	}
 }
 
@@ -886,4 +892,143 @@ func (m *Memory) PruneWorkspaceSnapshots(_ context.Context, tenantID, workspaceI
 	sort.Slice(kept, func(i, j int) bool { return kept[i].Version < kept[j].Version })
 	m.workspaceSnaps[k] = kept
 	return deleted, nil
+}
+
+func (m *Memory) GetAgent(_ context.Context, tenantID, agentID string) (contracts.Agent, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	a, ok := m.agents[key(tenantID, agentID)]
+	if !ok {
+		return contracts.Agent{}, ErrNotFound
+	}
+	return a, nil
+}
+
+func (m *Memory) CreateAgent(_ context.Context, a contracts.Agent) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k := key(a.TenantID, a.ID)
+	if _, ok := m.agents[k]; ok {
+		return ErrConflict
+	}
+	now := time.Now().UTC()
+	if a.CreatedAt.IsZero() {
+		a.CreatedAt = now
+	}
+	if a.UpdatedAt.IsZero() {
+		a.UpdatedAt = a.CreatedAt
+	}
+	m.agents[k] = a
+	return nil
+}
+
+func skillKey(tenantID, skillID string) string { return tenantID + "/" + skillID }
+
+func (m *Memory) CreateSkill(_ context.Context, skill contracts.Skill, version contracts.SkillVersion) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, existing := range m.skills {
+		if existing.TenantID == skill.TenantID && existing.Name == skill.Name {
+			return ErrConflict
+		}
+	}
+	now := time.Now().UTC()
+	if skill.CreatedAt.IsZero() {
+		skill.CreatedAt = now
+	}
+	skill.UpdatedAt = now
+	if skill.ID == "" {
+		skill.ID = "sk_" + NewID()[:16]
+	}
+	if version.ID == "" {
+		version.ID = "skv_" + NewID()[:16]
+	}
+	version.TenantID = skill.TenantID
+	version.SkillID = skill.ID
+	version.Version = 1
+	if version.CreatedAt.IsZero() {
+		version.CreatedAt = now
+	}
+	if version.Files == nil {
+		version.Files = []contracts.SkillFile{}
+	}
+	skill.CurrentVersion = 1
+	m.skills[skillKey(skill.TenantID, skill.ID)] = skill
+	m.skillVersions[skillKey(skill.TenantID, skill.ID)] = []contracts.SkillVersion{version}
+	return nil
+}
+
+func (m *Memory) GetSkill(_ context.Context, tenantID, skillID string) (contracts.Skill, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	s, ok := m.skills[skillKey(tenantID, skillID)]
+	if !ok {
+		return contracts.Skill{}, ErrNotFound
+	}
+	return s, nil
+}
+
+func (m *Memory) ListSkills(_ context.Context, tenantID string) ([]contracts.Skill, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var out []contracts.Skill
+	for _, s := range m.skills {
+		if s.TenantID == tenantID {
+			out = append(out, s)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out, nil
+}
+
+func (m *Memory) GetSkillVersion(_ context.Context, tenantID, skillID string, version int64) (contracts.SkillVersion, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, v := range m.skillVersions[skillKey(tenantID, skillID)] {
+		if v.Version == version {
+			return v, nil
+		}
+	}
+	return contracts.SkillVersion{}, ErrNotFound
+}
+
+func (m *Memory) AddSkillVersion(_ context.Context, tenantID, skillID, description string, version contracts.SkillVersion) (contracts.Skill, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k := skillKey(tenantID, skillID)
+	skill, ok := m.skills[k]
+	if !ok {
+		return contracts.Skill{}, ErrNotFound
+	}
+	now := time.Now().UTC()
+	if version.ID == "" {
+		version.ID = "skv_" + NewID()[:16]
+	}
+	version.TenantID = tenantID
+	version.SkillID = skillID
+	version.Version = skill.CurrentVersion + 1
+	if version.CreatedAt.IsZero() {
+		version.CreatedAt = now
+	}
+	if version.Files == nil {
+		version.Files = []contracts.SkillFile{}
+	}
+	m.skillVersions[k] = append(m.skillVersions[k], version)
+	skill.CurrentVersion = version.Version
+	skill.Description = description
+	skill.UpdatedAt = now
+	m.skills[k] = skill
+	return skill, nil
+}
+
+func (m *Memory) DeleteSkill(_ context.Context, tenantID, skillID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k := skillKey(tenantID, skillID)
+	if _, ok := m.skills[k]; !ok {
+		return ErrNotFound
+	}
+	delete(m.skills, k)
+	delete(m.skillVersions, k)
+	return nil
 }

@@ -1289,3 +1289,191 @@ func (p *Postgres) PruneWorkspaceSnapshots(ctx context.Context, tenantID, worksp
 	}
 	return out, rows.Err()
 }
+
+func (p *Postgres) GetAgent(ctx context.Context, tenantID, agentID string) (contracts.Agent, error) {
+	var a contracts.Agent
+	var model, systemPrompt pgtype.Text
+	err := p.pool.QueryRow(ctx, `
+		SELECT id, tenant_id, name, harness_type, model, created_at, updated_at
+		FROM agents WHERE tenant_id=$1 AND id=$2`, tenantID, agentID,
+	).Scan(&a.ID, &a.TenantID, &a.Name, &a.HarnessType, &model, &a.CreatedAt, &a.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return a, ErrNotFound
+	}
+	if err != nil {
+		return a, err
+	}
+	if model.Valid {
+		a.Model = model.String
+	}
+	_ = systemPrompt
+	return a, nil
+}
+
+func (p *Postgres) CreateSkill(ctx context.Context, skill contracts.Skill, version contracts.SkillVersion) error {
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	now := time.Now().UTC()
+	if skill.CreatedAt.IsZero() {
+		skill.CreatedAt = now
+	}
+	if skill.ID == "" {
+		skill.ID = "sk_" + NewID()[:16]
+	}
+	if version.ID == "" {
+		version.ID = "skv_" + NewID()[:16]
+	}
+	if version.Files == nil {
+		version.Files = []contracts.SkillFile{}
+	}
+	files, err := json.Marshal(version.Files)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `
+		INSERT INTO skills (id, tenant_id, name, description, current_version, created_by, created_at, updated_at)
+		VALUES ($1,$2,$3,$4,1,$5,$6,$6)`,
+		skill.ID, skill.TenantID, skill.Name, skill.Description, textOrNil(skill.CreatedBy), skill.CreatedAt)
+	if isUniqueViolation(err) {
+		return ErrConflict
+	}
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `
+		INSERT INTO skill_versions (id, tenant_id, skill_id, version, instructions_md, files_json, created_at)
+		VALUES ($1,$2,$3,1,$4,$5,$6)`,
+		version.ID, skill.TenantID, skill.ID, version.InstructionsMD, files, now)
+	if err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+func (p *Postgres) GetSkill(ctx context.Context, tenantID, skillID string) (contracts.Skill, error) {
+	var s contracts.Skill
+	var createdBy pgtype.Text
+	err := p.pool.QueryRow(ctx, `
+		SELECT id, tenant_id, name, description, current_version, created_by, created_at, updated_at
+		FROM skills WHERE tenant_id=$1 AND id=$2`, tenantID, skillID,
+	).Scan(&s.ID, &s.TenantID, &s.Name, &s.Description, &s.CurrentVersion,
+		&createdBy, &s.CreatedAt, &s.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return s, ErrNotFound
+	}
+	if err != nil {
+		return s, err
+	}
+	if createdBy.Valid {
+		s.CreatedBy = createdBy.String
+	}
+	return s, nil
+}
+
+func (p *Postgres) ListSkills(ctx context.Context, tenantID string) ([]contracts.Skill, error) {
+	rows, err := p.pool.Query(ctx, `
+		SELECT id, tenant_id, name, description, current_version, created_by, created_at, updated_at
+		FROM skills WHERE tenant_id=$1 ORDER BY name`, tenantID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []contracts.Skill
+	for rows.Next() {
+		var s contracts.Skill
+		var createdBy pgtype.Text
+		if err := rows.Scan(&s.ID, &s.TenantID, &s.Name, &s.Description,
+			&s.CurrentVersion, &createdBy, &s.CreatedAt, &s.UpdatedAt); err != nil {
+			return nil, err
+		}
+		if createdBy.Valid {
+			s.CreatedBy = createdBy.String
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
+func (p *Postgres) GetSkillVersion(ctx context.Context, tenantID, skillID string, version int64) (contracts.SkillVersion, error) {
+	var v contracts.SkillVersion
+	var files []byte
+	err := p.pool.QueryRow(ctx, `
+		SELECT id, tenant_id, skill_id, version, instructions_md, files_json, created_at
+		FROM skill_versions
+		WHERE tenant_id=$1 AND skill_id=$2 AND version=$3`,
+		tenantID, skillID, version,
+	).Scan(&v.ID, &v.TenantID, &v.SkillID, &v.Version, &v.InstructionsMD, &files, &v.CreatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return v, ErrNotFound
+	}
+	if err != nil {
+		return v, err
+	}
+	if len(files) > 0 {
+		_ = json.Unmarshal(files, &v.Files)
+	}
+	if v.Files == nil {
+		v.Files = []contracts.SkillFile{}
+	}
+	return v, nil
+}
+
+func (p *Postgres) AddSkillVersion(ctx context.Context, tenantID, skillID, description string, version contracts.SkillVersion) (contracts.Skill, error) {
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return contracts.Skill{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	var curVer int64
+	err = tx.QueryRow(ctx, `
+		SELECT current_version FROM skills WHERE tenant_id=$1 AND id=$2 FOR UPDATE`,
+		tenantID, skillID).Scan(&curVer)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return contracts.Skill{}, ErrNotFound
+	}
+	if err != nil {
+		return contracts.Skill{}, err
+	}
+	now := time.Now().UTC()
+	if version.ID == "" {
+		version.ID = "skv_" + NewID()[:16]
+	}
+	if version.Files == nil {
+		version.Files = []contracts.SkillFile{}
+	}
+	files, err := json.Marshal(version.Files)
+	if err != nil {
+		return contracts.Skill{}, err
+	}
+	next := curVer + 1
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO skill_versions (id, tenant_id, skill_id, version, instructions_md, files_json, created_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+		version.ID, tenantID, skillID, next, version.InstructionsMD, files, now); err != nil {
+		return contracts.Skill{}, err
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE skills SET description=$3, current_version=$4, updated_at=now()
+		WHERE tenant_id=$1 AND id=$2`, tenantID, skillID, description, next); err != nil {
+		return contracts.Skill{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return contracts.Skill{}, err
+	}
+	return p.GetSkill(ctx, tenantID, skillID)
+}
+
+func (p *Postgres) DeleteSkill(ctx context.Context, tenantID, skillID string) error {
+	tag, err := p.pool.Exec(ctx, `
+		DELETE FROM skills WHERE tenant_id=$1 AND id=$2`, tenantID, skillID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}

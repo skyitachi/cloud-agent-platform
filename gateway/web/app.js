@@ -17,6 +17,8 @@ const state = {
   sessionTitle: "新对话",
   sessionRole: "editor",
   sessionMembers: [],
+  skills: [],
+  editingSkillId: null,
   members: [],
   membersOpen: false,
   source: null,
@@ -43,6 +45,7 @@ const workspaceSelect = $("workspace-select");
 const workspaceModal = $("workspace-modal");
 const sessionMembersModal = $("session-members-modal");
 const loginModal = $("login-modal");
+const skillsModal = $("skills-modal");
 const agentSelect = $("agent-select");
 const sessionListEl = $("session-list");
 const sessionCountEl = $("session-count");
@@ -904,6 +907,35 @@ async function uploadWorkspaceFile(event) {
   }
 }
 
+async function forkWorkspace() {
+  if (!state.workspaceId) return;
+  const name = (prompt("复制工作区的新名称", workspaceName() + " copy") || "").trim();
+  if (!name) return;
+  try {
+    const data = await api(
+      "/api/v1/workspaces/" + encodeURIComponent(state.workspaceId) + "/fork",
+      { method: "POST", body: JSON.stringify({ name }) },
+    );
+    const id = data.workspace?.workspace_id;
+    toast("已复制工作区");
+    await loadWorkspaces();
+    if (id) {
+      state.workspaceId = id;
+      localStorage.setItem("ccs_workspace_id", id);
+      renderWorkspaces();
+      closeSource();
+      state.sessionId = null;
+      localStorage.removeItem("ccs_session_id");
+      clearMessages();
+      await loadSessions();
+      newChat({ focus: false });
+      await openWorkspaceModal();
+    }
+  } catch (err) {
+    toast("复制工作区失败：" + err.message);
+  }
+}
+
 async function bindWorkspaceFeishu() {
   if (!state.workspaceId) return;
   try {
@@ -1244,6 +1276,117 @@ function logoutKey() {
   location.reload();
 }
 
+function openSkillsModal() {
+  skillsModal.hidden = false;
+  resetSkillForm();
+  loadSkills().catch((err) => toast("加载 Skills 失败：" + err.message));
+}
+
+function closeSkillsModal() {
+  skillsModal.hidden = true;
+}
+
+function resetSkillForm() {
+  state.editingSkillId = null;
+  $("skill-form").reset();
+  $("skill-save-btn").textContent = "创建 Skill";
+  $("skill-cancel-btn").hidden = true;
+}
+
+function renderSkills() {
+  const list = $("skills-list");
+  list.replaceChildren();
+  if (state.skills.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "session-empty";
+    empty.textContent = "还没有 Skill";
+    list.appendChild(empty);
+    return;
+  }
+  for (const sk of state.skills) {
+    const row = document.createElement("div");
+    row.className = "member-row skill-row";
+    const meta = document.createElement("div");
+    meta.className = "member-meta";
+    const name = document.createElement("strong");
+    name.textContent = sk.name + " · v" + sk.current_version;
+    const desc = document.createElement("span");
+    desc.textContent = sk.description || "（无简介）";
+    meta.append(name, desc);
+    row.appendChild(meta);
+
+    const edit = document.createElement("button");
+    edit.type = "button";
+    edit.className = "member-key-btn";
+    edit.textContent = "编辑";
+    edit.addEventListener("click", async () => {
+      try {
+        const data = await api("/api/v1/skills/" + encodeURIComponent(sk.skill_id));
+        state.editingSkillId = sk.skill_id;
+        $("skill-name").value = sk.name;
+        $("skill-name").disabled = true;
+        $("skill-desc").value = sk.description || "";
+        $("skill-instructions").value = data.version?.instructions_md || "";
+        $("skill-save-btn").textContent = "保存新版本";
+        $("skill-cancel-btn").hidden = false;
+      } catch (err) {
+        toast("加载失败：" + err.message);
+      }
+    });
+    const del = document.createElement("button");
+    del.type = "button";
+    del.className = "member-remove";
+    del.textContent = "删除";
+    del.addEventListener("click", () => deleteSkill(sk));
+    row.append(edit, del);
+    list.appendChild(row);
+  }
+}
+
+async function loadSkills() {
+  const data = await api("/api/v1/skills");
+  state.skills = data.skills || [];
+  renderSkills();
+}
+
+async function submitSkill(event) {
+  event.preventDefault();
+  const name = $("skill-name").value.trim();
+  const description = $("skill-desc").value.trim();
+  const instructions_md = $("skill-instructions").value;
+  if (!name) return;
+  try {
+    if (state.editingSkillId) {
+      await api("/api/v1/skills/" + encodeURIComponent(state.editingSkillId), {
+        method: "PUT",
+        body: JSON.stringify({ description, instructions_md }),
+      });
+      toast("已保存新版本");
+    } else {
+      await api("/api/v1/skills", {
+        method: "POST",
+        body: JSON.stringify({ name, description, instructions_md }),
+      });
+      toast("Skill 已创建");
+    }
+    resetSkillForm();
+    await loadSkills();
+  } catch (err) {
+    toast("保存失败：" + err.message);
+  }
+}
+
+async function deleteSkill(skill) {
+  if (!confirm("确定删除 Skill " + skill.name + "？")) return;
+  try {
+    await api("/api/v1/skills/" + encodeURIComponent(skill.skill_id), { method: "DELETE" });
+    toast("已删除");
+    await loadSkills();
+  } catch (err) {
+    toast("删除失败：" + err.message);
+  }
+}
+
 /* ---------------- theme / layout ---------------- */
 
 function effectiveTheme() {
@@ -1312,6 +1455,17 @@ function bind() {
     if (e.target === workspaceModal) closeWorkspaceModal();
   });
   $("ws-feishu-bind").addEventListener("click", bindWorkspaceFeishu);
+  $("ws-fork-btn").addEventListener("click", forkWorkspace);
+  $("skills-btn").addEventListener("click", openSkillsModal);
+  $("skills-close").addEventListener("click", closeSkillsModal);
+  skillsModal.addEventListener("click", (e) => {
+    if (e.target === skillsModal) closeSkillsModal();
+  });
+  $("skill-form").addEventListener("submit", submitSkill);
+  $("skill-cancel-btn").addEventListener("click", () => {
+    $("skill-name").disabled = false;
+    resetSkillForm();
+  });
   $("ws-upload").addEventListener("change", uploadWorkspaceFile);
   agentSelect.addEventListener("change", () => switchAgent(agentSelect.value));
   $("login-btn").addEventListener("click", openLoginModal);

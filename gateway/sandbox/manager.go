@@ -14,6 +14,7 @@ import (
 	"log"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -211,6 +212,7 @@ acquired:
 		return
 	}
 
+	harness, model := m.agentConfig(ctx, sess)
 	expectedWS, expectedCP, err := m.restore(ctx, sess, workspaceID, turnID)
 	if err != nil {
 		m.fail(tenantID, sessionID, turnID, "restore snapshot: "+err.Error())
@@ -233,7 +235,7 @@ acquired:
 		return
 	}
 
-	req, err := m.turnRequest(ctx, tenantID, sessionID, turnID)
+	req, err := m.turnRequest(ctx, tenantID, sessionID, turnID, harness, model)
 	if err != nil {
 		m.fail(tenantID, sessionID, turnID, "build turn request: "+err.Error())
 		return
@@ -280,12 +282,32 @@ acquired:
 		return
 	}
 	if err := m.workspaceCommit(ctx, sb, sess, workspaceID, turnID,
-		outcome.assistantMessageID, outcome.nativeID, expectedWS, expectedCP, lease.FencingToken); err != nil {
+		outcome.assistantMessageID, outcome.nativeID, harness, expectedWS, expectedCP, lease.FencingToken); err != nil {
 		m.fail(tenantID, sessionID, turnID, "snapshot: "+err.Error())
 	}
 }
 
-func (m *Manager) turnRequest(ctx context.Context, tenantID, sessionID, turnID string) (contracts.TurnRequest, error) {
+// agentConfig resolves the session agent's harness and model, falling back to
+// gateway defaults when the agent row is missing or fields are empty.
+func (m *Manager) agentConfig(ctx context.Context, sess contracts.Session) (string, string) {
+	harness, model := m.cfg.Harness, m.cfg.Model
+	if sess.AgentID != "" {
+		if a, err := m.store.GetAgent(ctx, sess.TenantID, sess.AgentID); err == nil {
+			if strings.TrimSpace(a.HarnessType) != "" {
+				harness = a.HarnessType
+			}
+			if strings.TrimSpace(a.Model) != "" {
+				model = a.Model
+			}
+		}
+	}
+	if harness == "" {
+		harness = "claude-agent-sdk"
+	}
+	return harness, model
+}
+
+func (m *Manager) turnRequest(ctx context.Context, tenantID, sessionID, turnID, harness, model string) (contracts.TurnRequest, error) {
 	msgs, err := m.store.ListMessages(ctx, tenantID, sessionID, 200)
 	if err != nil {
 		return contracts.TurnRequest{}, err
@@ -305,21 +327,38 @@ func (m *Manager) turnRequest(ctx context.Context, tenantID, sessionID, turnID s
 	req := contracts.TurnRequest{
 		SessionID:   sessionID,
 		TurnID:      turnID,
-		HarnessType: m.cfg.Harness,
+		HarnessType: harness,
 		Input:       input,
 		History:     history,
 		Policy:      contracts.Policy{},
 		Workspace:   "/workspace",
 		AgentHome:   "/agent-home",
-		Model:       m.cfg.Model,
+		Model:       model,
 		MaxTurns:    30,
 	}
 	if ver, err := m.store.GetSessionVersion(ctx, tenantID, sessionID); err == nil &&
-		ver.NativeID != "" && (ver.NativeHarness == "" || ver.NativeHarness == m.cfg.Harness) {
+		ver.NativeID != "" && (ver.NativeHarness == "" || ver.NativeHarness == harness) {
 		req.Resume = &contracts.ResumeState{
-			HarnessType:   m.cfg.Harness,
+			HarnessType:   harness,
 			NativeID:      ver.NativeID,
 			HeadMessageID: ver.HeadMessageID,
+		}
+	}
+	if skills, err := m.store.ListSkills(ctx, tenantID); err == nil {
+		for _, sk := range skills {
+			v, err := m.store.GetSkillVersion(ctx, tenantID, sk.ID, sk.CurrentVersion)
+			if err != nil {
+				continue
+			}
+			paths := make([]string, 0, len(v.Files))
+			for _, f := range v.Files {
+				paths = append(paths, f.Path)
+			}
+			req.Skills = append(req.Skills, contracts.SkillSpec{
+				Name: sk.Name, Description: sk.Description,
+				InstructionsMD: v.InstructionsMD, Files: paths,
+				Version: strconv.FormatInt(v.Version, 10),
+			})
 		}
 	}
 	if m.cfg.LLMBaseURL != "" && m.cfg.Issuer != nil {
@@ -503,7 +542,7 @@ func (m *Manager) dehydrateWorkspaceCAS(ctx context.Context, sb *agentsandbox.Sa
 // workspaceCommit dehydrates the workspace to CAS, materializes the session
 // transcript inside the workspace projection, snapshots /agent-home, and
 // advances the workspace + session versions in one PG transaction.
-func (m *Manager) workspaceCommit(ctx context.Context, sb *agentsandbox.Sandbox, sess contracts.Session, workspaceID, turnID, assistantMessageID, nativeID string, expectedWS, expectedCP, fencingToken int64) error {
+func (m *Manager) workspaceCommit(ctx context.Context, sb *agentsandbox.Sandbox, sess contracts.Session, workspaceID, turnID, assistantMessageID, nativeID, harness string, expectedWS, expectedCP, fencingToken int64) error {
 	dehy, err := m.dehydrateWorkspaceCAS(ctx, sb, sess, workspaceID, turnID)
 	if err != nil {
 		return err
@@ -579,13 +618,13 @@ func (m *Manager) workspaceCommit(ctx context.Context, sb *agentsandbox.Sandbox,
 		_, _ = sb.Run(ctx, `rm -f /workspace/.ccs-home.tgz`, agentsandbox.WithTimeout(30*time.Second))
 		stamp := time.Now().UTC().Format("20060102T150405.000000000Z")
 		homeURI, err := m.cfg.Snapshots.Put(ctx,
-			fmt.Sprintf("sessions/%s/checkpoints/%s/%s.tgz", sess.ID, m.cfg.Harness, stamp), home)
+			fmt.Sprintf("sessions/%s/checkpoints/%s/%s.tgz", sess.ID, harness, stamp), home)
 		if err != nil {
 			return fmt.Errorf("store checkpoint: %w", err)
 		}
 		checkpoint = &store.Snapshot{
 			TenantID: sess.TenantID, SessionID: sess.ID, Kind: "checkpoint",
-			HarnessType: m.cfg.Harness, S3URI: homeURI,
+			HarnessType: harness, S3URI: homeURI,
 		}
 	}
 
@@ -606,7 +645,7 @@ func (m *Manager) workspaceCommit(ctx context.Context, sb *agentsandbox.Sandbox,
 		WorkspaceFileCount:        fileCount,
 		WorkspaceFencingToken:     fencingToken,
 		NativeID:                  nativeID,
-		NativeHarness:             m.cfg.Harness,
+		NativeHarness:             harness,
 	})
 }
 
