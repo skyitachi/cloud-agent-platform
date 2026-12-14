@@ -102,6 +102,12 @@ func main() {
 		RouterNamespace: cfg.routerNS,
 		Connectivity:    conn,
 		ShutdownAfter:   cfg.jobTimeout + 5*time.Minute, // safety net if we die mid-job
+		// A session turn runs through the SDK's non-streaming /execute, which
+		// only sends response headers after the whole turn finishes. The SDK
+		// defaults PerAttemptTimeout to 60s, so any long turn failed with
+		// "timeout awaiting response headers". Keep it above the job cap;
+		// per-call contexts still enforce the real deadlines.
+		PerAttemptTimeout: cfg.jobTimeout + time.Minute,
 	})
 	if err != nil {
 		log.Fatalf("sandbox client: %v", err)
