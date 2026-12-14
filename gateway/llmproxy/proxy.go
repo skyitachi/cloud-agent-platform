@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -33,12 +34,33 @@ func NewProxyAuth(issuer *Issuer, upstream, authMode, token string) *Proxy {
 		Upstream:      strings.TrimRight(upstream, "/"),
 		UpstreamToken: token,
 		AuthMode:      authMode,
-		Client: &http.Client{
-			Transport: &http.Transport{
-				ResponseHeaderTimeout: 60 * time.Second,
-				MaxIdleConnsPerHost:   4,
-			},
-		},
+		Client: &http.Client{Transport: newUpstreamTransport()},
+	}
+}
+
+// newUpstreamTransport builds the client used to reach the LLM provider.
+//
+// HTTP/1.1 only on purpose: a stale pooled HTTP/2 connection to the upstream
+// silently swallowed requests (each waited the full ResponseHeaderTimeout and
+// failed with "http2: timeout awaiting response headers", then every later
+// request reused the same dead connection). Short idle timeout also ensures a
+// connection idle between turns is closed and redialed.
+func newUpstreamTransport() *http.Transport {
+	protocols := new(http.Protocols)
+	protocols.SetHTTP1(true)
+	return &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		ForceAttemptHTTP2:     false,
+		Protocols:             protocols,
+		MaxIdleConns:          10,
+		MaxIdleConnsPerHost:   4,
+		IdleConnTimeout:       30 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: time.Second,
+		// DeepSeek may take a while to start a streaming response; the
+		// per-turn token and request context still bound the total request.
+		ResponseHeaderTimeout: 5 * time.Minute,
 	}
 }
 

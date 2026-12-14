@@ -28,6 +28,14 @@ type Store interface {
 	ConsumeBindingCode(ctx context.Context, code, provider string) (contracts.IdentityLink, error)
 	GetChannelBinding(ctx context.Context, provider, channelID, threadID string) (contracts.ChannelBinding, error)
 	CreateChannelBinding(ctx context.Context, binding contracts.ChannelBinding) error
+	SetChannelBinding(ctx context.Context, binding contracts.ChannelBinding) error
+
+	// Workspace binding codes and chat -> workspace bindings.
+	CreateWorkspaceBindingCode(ctx context.Context, code, tenantID, workspaceID, userID, provider string, expiresAt time.Time) error
+	ConsumeWorkspaceBindingCode(ctx context.Context, code, provider string) (contracts.WorkspaceBindingCode, error)
+	GetChannelWorkspaceBinding(ctx context.Context, provider, channelID, threadID string) (contracts.ChannelWorkspaceBinding, error)
+	SetChannelWorkspaceBinding(ctx context.Context, binding contracts.ChannelWorkspaceBinding) error
+	DeleteChannelWorkspaceBinding(ctx context.Context, provider, channelID, threadID string) error
 }
 
 // ValidRole reports whether role is a tenant membership role.

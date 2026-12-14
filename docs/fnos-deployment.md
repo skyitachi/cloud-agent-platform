@@ -74,7 +74,7 @@ install.sh
 agent-sandbox.yaml
 images/{sandbox,gateway,controller,postgres}.tar
 manifests/{sandbox-template,warmpool,postgres,gateway,gateway-nodeport}.yaml
-manifests/{0001_init,0002_seed}.sql
+manifests/{0001_init,0002_orgs,0002_seed,0003_identity_codes}.sql
 TAG  K3S_VERSION  AGENT_SANDBOX_VERSION
 ```
 
@@ -363,7 +363,7 @@ gateway 日志：
 ## 8. 安全与生产化
 
 - 当前为单节点、gateway 单副本；P0 的内存 Broker 不支持跨副本 SSE 续传。
-- 快照落在 gateway 的 emptyDir，gateway 重启会丢；生产接 S3/PVC。
+- 快照落在 gateway 的 PVC `ccs-gateway-snapshots`（2Gi RWO，`Recreate`）；生产可替换为 S3/对象存储。
 - `kata-qemu` 未启用；fnOS 有 `/dev/kvm`，可按 `k8s/microvm/README.md` 追加。
 - NodePort 无 TLS；静态 API Key 和演示 Secret 不适合生产。
 - 生产前至少：换真实 Secret/证书、限制 NetworkPolicy、移除

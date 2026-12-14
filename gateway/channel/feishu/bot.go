@@ -12,6 +12,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"regexp"
 	"strings"
@@ -148,7 +149,45 @@ func (b *Bot) handleMessage(ev *larkim.P2MessageReceiveV1) {
 		return
 	}
 
-	// 3. Choose an agent for the tenant.
+	// 3. Workspace binding and /ws commands (identity already resolved).
+	if code, ok := parseWorkspaceBindingCode(text); ok {
+		b.handleWorkspaceBind(ctx, msg, link, chatID, code)
+		return
+	}
+	if cmd, arg, ok := parseWSCommand(text); ok {
+		if cmd == "bind" {
+			if code, ok := parseWorkspaceBindingCode(arg); ok {
+				b.handleWorkspaceBind(ctx, msg, link, chatID, code)
+			} else {
+				b.reply(msg, "用法：/ws bind wsbind-xxxxxxxx")
+			}
+			return
+		}
+		b.handleWSCommand(ctx, msg, link, chatID, cmd, arg)
+		return
+	}
+
+	// 4. Resolve the workspace for this chat (bound or tenant default) and
+	// enforce tenant membership/write permission.
+	channelID := chatID + "|" + link.TenantID
+	workspaceID, workspaceName, err := b.resolveWorkspace(ctx, link, channelID)
+	if err != nil {
+		log.Printf("feishu: resolve workspace: %v", err)
+		b.reply(msg, "工作区不可用："+err.Error())
+		return
+	}
+	role, err := b.dir.GetMembership(ctx, link.TenantID, link.UserID)
+	if err != nil {
+		b.reply(msg, "你还不是当前组织的成员，无法使用这个工作区。")
+		return
+	}
+	if role == "viewer" {
+		b.reply(msg, "当前账号是只读成员，不能执行任务。")
+		return
+	}
+	_ = workspaceName
+
+	// 5. Choose an agent for the tenant.
 	agentID := b.cfg.AgentID
 	if agentID == "" {
 		agents, err := b.dir.ListAgents(ctx, link.TenantID)
@@ -161,16 +200,15 @@ func (b *Bot) handleMessage(ev *larkim.P2MessageReceiveV1) {
 		return
 	}
 
-	// 4. One session per chat+tenant (and thread, when present).
-	channelID := chatID + "|" + link.TenantID
-	sessionID, err := b.ensureSession(ctx, link.TenantID, link.UserID, agentID, channelID, threadID, text)
+	// 6. One session per chat+tenant+workspace (and thread, when present).
+	sessionID, err := b.ensureSession(ctx, link.TenantID, link.UserID, agentID, workspaceID, channelID, threadID, text)
 	if err != nil {
 		log.Printf("feishu: session: %v", err)
 		b.reply(msg, "创建会话失败，请稍后重试。")
 		return
 	}
 
-	// 5. Run the turn and reply with the assistant text.
+	// 7. Run the turn and reply with the assistant text.
 	reply, err := b.runTurn(ctx, link.TenantID, link.UserID, sessionID, messageID, text)
 	if err != nil {
 		log.Printf("feishu: turn: %v", err)
@@ -183,36 +221,180 @@ func (b *Bot) handleMessage(ev *larkim.P2MessageReceiveV1) {
 	b.reply(msg, reply)
 }
 
-func (b *Bot) ensureSession(ctx context.Context, tenantID, userID, agentID, channelID, threadID, text string) (string, error) {
+func (b *Bot) handleWorkspaceBind(ctx context.Context, msg *larkim.EventMessage, link contracts.IdentityLink, chatID, code string) {
+	bc, err := b.dir.ConsumeWorkspaceBindingCode(ctx, code, "feishu")
+	if err != nil {
+		b.reply(msg, "工作区绑定码无效或已过期，请在 Web 端重新生成。")
+		return
+	}
+	if bc.TenantID != link.TenantID || bc.UserID != link.UserID {
+		b.reply(msg, "这个工作区绑定码不属于当前账号或组织。")
+		return
+	}
+	role, err := b.dir.GetMembership(ctx, bc.TenantID, bc.UserID)
+	if err != nil || role == "viewer" {
+		b.reply(msg, "当前账号没有该工作区的写权限。")
+		return
+	}
+	ws, err := b.store.GetWorkspace(ctx, bc.TenantID, bc.WorkspaceID)
+	if err != nil || ws.Status != "active" {
+		b.reply(msg, "工作区不存在或已删除。")
+		return
+	}
+	channelID := chatID + "|" + link.TenantID
+	if err := b.dir.SetChannelWorkspaceBinding(ctx, contracts.ChannelWorkspaceBinding{
+		TenantID: bc.TenantID, Provider: "feishu", ChannelID: channelID, ThreadID: "",
+		WorkspaceID: ws.ID, BoundBy: link.UserID,
+	}); err != nil {
+		log.Printf("feishu: bind workspace: %v", err)
+		b.reply(msg, "绑定工作区失败，请稍后重试。")
+		return
+	}
+	b.reply(msg, "绑定工作区成功："+ws.Name+" ("+ws.Slug+")。后续消息将在这个工作区执行。")
+}
+
+func (b *Bot) resolveWorkspace(ctx context.Context, link contracts.IdentityLink, channelID string) (string, string, error) {
+	if binding, err := b.dir.GetChannelWorkspaceBinding(ctx, "feishu", channelID, ""); err == nil {
+		if binding.TenantID != link.TenantID {
+			return "", "", errors.New("此会话已绑定到其他组织的工作区")
+		}
+		if ws, err := b.store.GetWorkspace(ctx, binding.TenantID, binding.WorkspaceID); err == nil && ws.Status == "active" {
+			return ws.ID, ws.Name, nil
+		}
+		return "", "", errors.New("绑定的工作区不存在")
+	}
+	ws, err := b.store.EnsureDefaultWorkspace(ctx, link.TenantID, link.UserID)
+	if err != nil {
+		return "", "", err
+	}
+	return ws.ID, ws.Name, nil
+}
+
+func (b *Bot) handleWSCommand(ctx context.Context, msg *larkim.EventMessage, link contracts.IdentityLink, chatID, cmd, arg string) {
+	channelID := chatID + "|" + link.TenantID
+	_, bindingErr := b.dir.GetChannelWorkspaceBinding(ctx, "feishu", channelID, "")
+	switch cmd {
+	case "status", "current", "":
+		ws, name, err := b.resolveWorkspace(ctx, link, channelID)
+		if err != nil {
+			b.reply(msg, "当前工作区不可用："+err.Error())
+			return
+		}
+		via := "默认工作区"
+		if bindingErr == nil {
+			via = "已绑定"
+		}
+		w, err := b.store.GetWorkspace(ctx, link.TenantID, ws)
+		if err != nil {
+			b.reply(msg, "当前工作区不可用："+err.Error())
+			return
+		}
+		b.reply(msg, fmt.Sprintf("当前工作区（%s）：%s (%s)\nID: %s", via, name, w.Slug, w.ID))
+	case "list", "ls":
+		list, err := b.store.ListWorkspaces(ctx, link.TenantID)
+		if err != nil {
+			b.reply(msg, "查询工作区失败："+err.Error())
+			return
+		}
+		current, _, _ := b.resolveWorkspace(ctx, link, channelID)
+		var out strings.Builder
+		out.WriteString("工作区列表：\n")
+		for _, w := range list {
+			mark := "  "
+			if w.ID == current {
+				mark = "• "
+			}
+			fmt.Fprintf(&out, "%s%s (%s) · v%d\n", mark, w.Name, w.Slug, w.CurrentVersion)
+		}
+		out.WriteString("使用 /ws switch <slug> 切换，/ws unbind 解绑。")
+		b.reply(msg, out.String())
+	case "switch", "use":
+		key := strings.TrimSpace(arg)
+		if key == "" {
+			b.reply(msg, "用法：/ws switch <slug 或工作区名称>")
+			return
+		}
+		role, err := b.dir.GetMembership(ctx, link.TenantID, link.UserID)
+		if err != nil || role == "viewer" {
+			b.reply(msg, "当前账号没有切换工作区的写权限。")
+			return
+		}
+		list, err := b.store.ListWorkspaces(ctx, link.TenantID)
+		if err != nil {
+			b.reply(msg, "查询工作区失败："+err.Error())
+			return
+		}
+		var target *contracts.Workspace
+		for i := range list {
+			if list[i].Slug == key || strings.EqualFold(list[i].Name, key) || list[i].ID == key {
+				target = &list[i]
+				break
+			}
+		}
+		if target == nil {
+			b.reply(msg, "找不到工作区："+key+"。发送 /ws list 查看可用工作区。")
+			return
+		}
+		if lease, err := b.store.GetWorkspaceLease(ctx, target.ID); err == nil && lease.ExpiresAt.After(time.Now()) {
+			b.reply(msg, "该工作区当前有任务运行中，请稍后再切换。")
+			return
+		}
+		if err := b.dir.SetChannelWorkspaceBinding(ctx, contracts.ChannelWorkspaceBinding{
+			TenantID: link.TenantID, Provider: "feishu", ChannelID: channelID, ThreadID: "",
+			WorkspaceID: target.ID, BoundBy: link.UserID,
+		}); err != nil {
+			b.reply(msg, "切换工作区失败："+err.Error())
+			return
+		}
+		b.reply(msg, "已切换到工作区："+target.Name+" ("+target.Slug+")。下一条消息将开启新的会话。")
+	case "unbind":
+		if err := b.dir.DeleteChannelWorkspaceBinding(ctx, "feishu", channelID, ""); err != nil {
+			b.reply(msg, "解绑失败："+err.Error())
+			return
+		}
+		b.reply(msg, "已解绑工作区，后续消息将使用默认工作区。")
+	default:
+		b.reply(msg, "可用命令：/ws status、/ws list、/ws switch <slug>、/ws unbind、/ws bind <wsbind-code>")
+	}
+}
+
+func (b *Bot) ensureSession(ctx context.Context, tenantID, userID, agentID, workspaceID, channelID, threadID, text string) (string, error) {
 	b.bindingMu.Lock()
 	defer b.bindingMu.Unlock()
 
 	if existing, err := b.dir.GetChannelBinding(ctx, "feishu", channelID, threadID); err == nil {
-		return existing.SessionID, nil
+		if sess, serr := b.store.GetSession(ctx, tenantID, existing.SessionID); serr == nil {
+			if sess.WorkspaceID == workspaceID {
+				return existing.SessionID, nil
+			}
+			// Switching workspace starts a new session to avoid context crossover.
+			return b.createSessionBinding(ctx, tenantID, userID, agentID, workspaceID, channelID, threadID, text)
+		}
 	}
+	return b.createSessionBinding(ctx, tenantID, userID, agentID, workspaceID, channelID, threadID, text)
+}
+
+func (b *Bot) createSessionBinding(ctx context.Context, tenantID, userID, agentID, workspaceID, channelID, threadID, text string) (string, error) {
 	now := time.Now().UTC()
 	sess := contracts.Session{
-		ID:        "sess_" + store.NewID()[:16],
-		TenantID:  tenantID,
-		AgentID:   agentID,
-		OwnerID:   userID,
-		Status:    contracts.SessionCreated,
-		Title:     "Feishu · " + truncateRunes(text, 36),
-		CreatedAt: now,
-		UpdatedAt: now,
+		ID:          "sess_" + store.NewID()[:16],
+		TenantID:    tenantID,
+		AgentID:     agentID,
+		OwnerID:     userID,
+		WorkspaceID: workspaceID,
+		Status:      contracts.SessionCreated,
+		Title:       "Feishu · " + truncateRunes(text, 36),
+		CreatedAt:   now,
+		UpdatedAt:   now,
 	}
 	if err := b.store.CreateSession(ctx, sess); err != nil {
 		return "", err
 	}
-	if err := b.dir.CreateChannelBinding(ctx, contracts.ChannelBinding{
+	if err := b.dir.SetChannelBinding(ctx, contracts.ChannelBinding{
 		TenantID: tenantID, Provider: "feishu",
 		ChannelID: channelID, ThreadID: threadID, SessionID: sess.ID,
 	}); err != nil {
 		return "", err
-	}
-	// Another replica may have won the insert; prefer its session.
-	if existing, err := b.dir.GetChannelBinding(ctx, "feishu", channelID, threadID); err == nil {
-		return existing.SessionID, nil
 	}
 	return sess.ID, nil
 }
@@ -333,6 +515,29 @@ func parseBindingCode(text string) (string, bool) {
 		return "", false
 	}
 	return strings.ToLower(t), true
+}
+
+var workspaceBindingRe = regexp.MustCompile(`(?i)^wsbind-[a-f0-9]{8,64}$`)
+
+func parseWorkspaceBindingCode(text string) (string, bool) {
+	t := strings.TrimSpace(text)
+	if !workspaceBindingRe.MatchString(t) {
+		return "", false
+	}
+	return strings.ToLower(t), true
+}
+
+func parseWSCommand(text string) (string, string, bool) {
+	fields := strings.Fields(strings.TrimSpace(text))
+	if len(fields) == 0 || strings.ToLower(fields[0]) != "/ws" {
+		return "", "", false
+	}
+	if len(fields) == 1 {
+		return "status", "", true
+	}
+	cmd := strings.ToLower(fields[1])
+	arg := strings.TrimSpace(strings.Join(fields[2:], " "))
+	return cmd, arg, true
 }
 
 func extractText(msg *larkim.EventMessage) string {

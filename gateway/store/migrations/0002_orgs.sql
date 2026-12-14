@@ -4,7 +4,7 @@
 
 BEGIN;
 
-CREATE TABLE tenant_members (
+CREATE TABLE IF NOT EXISTS tenant_members (
     tenant_id   text NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
     user_id     text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     role        text NOT NULL CHECK (role IN ('owner','admin','member','viewer')),
@@ -12,13 +12,19 @@ CREATE TABLE tenant_members (
     PRIMARY KEY (tenant_id, user_id)
 );
 
--- Existing users become owners of their home tenant.
-INSERT INTO tenant_members (tenant_id, user_id, role)
-SELECT tenant_id, id, 'owner' FROM users
-ON CONFLICT (tenant_id, user_id) DO NOTHING;
+-- Existing users become owners of their home tenant on the first migration
+-- only. Re-running must not promote users added later (e.g. invited members).
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM tenant_members) THEN
+        INSERT INTO tenant_members (tenant_id, user_id, role)
+        SELECT tenant_id, id, 'owner' FROM users
+        ON CONFLICT (tenant_id, user_id) DO NOTHING;
+    END IF;
+END $$;
 
 -- External channel identity (Feishu open_id, etc.) -> platform user.
-CREATE TABLE identity_links (
+CREATE TABLE IF NOT EXISTS identity_links (
     tenant_id     text NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
     user_id       text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     provider      text NOT NULL,
@@ -28,7 +34,7 @@ CREATE TABLE identity_links (
 );
 
 -- A channel conversation (Feishu chat/thread, etc.) -> platform session.
-CREATE TABLE channel_bindings (
+CREATE TABLE IF NOT EXISTS channel_bindings (
     tenant_id   text NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
     provider    text NOT NULL,
     channel_id  text NOT NULL,
@@ -38,7 +44,7 @@ CREATE TABLE channel_bindings (
     PRIMARY KEY (provider, channel_id, thread_id)
 );
 
-CREATE INDEX tenant_members_user_idx ON tenant_members (user_id);
-CREATE INDEX channel_bindings_session_idx ON channel_bindings (session_id);
+CREATE INDEX IF NOT EXISTS tenant_members_user_idx ON tenant_members (user_id);
+CREATE INDEX IF NOT EXISTS channel_bindings_session_idx ON channel_bindings (session_id);
 
 COMMIT;

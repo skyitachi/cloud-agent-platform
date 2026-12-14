@@ -18,6 +18,9 @@ import http from "node:http";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
+import crypto from "node:crypto";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { spawn } from "node:child_process";
 import { getHarness } from "./harness/index.mjs";
 import { runOnce } from "./cli.mjs";
@@ -263,6 +266,263 @@ function streamCommand(res, command, timeoutMs) {
   });
 }
 
+
+/* ---------------- workspace CAS sync ---------------- */
+
+const WS_RESERVED_TOP = new Set([".workspace"]);
+
+function cleanWorkspaceRel(p) {
+  const raw = String(p || "").replace(/\\/g, "/");
+  if (!raw || raw.startsWith("/") || raw.includes("\0")) {
+    throw new Error(`invalid workspace path: ${p}`);
+  }
+  const clean = path.posix.normalize(raw);
+  if (clean === "." || clean === ".." || clean.startsWith("../")) {
+    throw new Error(`invalid workspace path: ${p}`);
+  }
+  return clean;
+}
+
+function workspaceFull(workspaceDir, rel) {
+  const full = path.resolve(workspaceDir, rel);
+  if (full !== workspaceDir && !full.startsWith(workspaceDir + path.sep)) {
+    throw new Error(`workspace path escapes root: ${rel}`);
+  }
+  return full;
+}
+
+function isIgnoredWorkspacePath(rel) {
+  if (!rel) return true;
+  const top = rel.split("/")[0];
+  if (top.startsWith(".ccs-")) return true;
+  if (WS_RESERVED_TOP.has(top)) return true;
+  return false;
+}
+
+function syncHeaders(token, extra = {}) {
+  return { Authorization: `Bearer ${token}`, ...extra };
+}
+
+async function fetchWorkspaceManifest(payload) {
+  const base = String(payload.base_url || "").replace(/\/+$/, "");
+  const wsID = encodeURIComponent(payload.workspace_id || "");
+  const res = await fetch(`${base}/internal/workspaces/${wsID}/manifest`, {
+    headers: syncHeaders(payload.token),
+  });
+  if (!res.ok) {
+    const text = await res.text().catch(() => "");
+    throw new Error(`fetch manifest: HTTP ${res.status} ${text.slice(0, 200)}`);
+  }
+  const m = await res.json();
+  if (!Array.isArray(m.entries)) m.entries = [];
+  return m;
+}
+
+async function clearWorkspaceForHydrate(workspaceDir) {
+  let entries = [];
+  try {
+    entries = await fsp.readdir(workspaceDir, { withFileTypes: true });
+  } catch (err) {
+    if (err.code === "ENOENT") return;
+    throw err;
+  }
+  for (const e of entries) {
+    if (e.name.startsWith(".ccs-")) continue; // control files written by the gateway
+    await fsp.rm(path.join(workspaceDir, e.name), { recursive: true, force: true });
+  }
+}
+
+async function hydrateWorkspace(payload) {
+  const workspaceDir = path.resolve(payload.workspace || BASE_DIR);
+  await fsp.mkdir(workspaceDir, { recursive: true });
+  const manifest = await fetchWorkspaceManifest(payload);
+  const entries = manifest.entries || [];
+  await clearWorkspaceForHydrate(workspaceDir);
+
+  // Create directories first, then files/symlinks; apply final modes at the end.
+  const dirs = entries
+    .filter((e) => e.type === "dir")
+    .map((e) => ({ ...e, path: cleanWorkspaceRel(e.path) }))
+    .sort((a, b) => a.path.localeCompare(b.path));
+  const files = entries
+    .filter((e) => e.type === "file")
+    .map((e) => ({ ...e, path: cleanWorkspaceRel(e.path) }));
+  const links = entries
+    .filter((e) => e.type === "symlink")
+    .map((e) => ({ ...e, path: cleanWorkspaceRel(e.path) }));
+
+  for (const d of dirs) {
+    await fsp.mkdir(workspaceFull(workspaceDir, d.path), { recursive: true, mode: 0o755 });
+  }
+
+  const base = String(payload.base_url || "").replace(/\/+$/, "");
+  const wsID = encodeURIComponent(payload.workspace_id || "");
+  let totalBytes = 0;
+  const download = async (e) => {
+    const full = workspaceFull(workspaceDir, e.path);
+    await fsp.mkdir(path.dirname(full), { recursive: true });
+    const res = await fetch(`${base}/internal/workspaces/${wsID}/blobs/${e.sha256}`, {
+      headers: syncHeaders(payload.token),
+    });
+    if (!res.ok || !res.body) {
+      throw new Error(`download blob ${e.sha256.slice(0, 12)}: HTTP ${res.status}`);
+    }
+    const tmp = path.join(path.dirname(full), `.ccs-tmp-${crypto.randomBytes(6).toString("hex")}`);
+    try {
+      await pipeline(Readable.fromWeb(res.body), fs.createWriteStream(tmp));
+      const st = await fsp.stat(tmp);
+      totalBytes += st.size;
+      const mode = e.path.startsWith(".workspace/") ? 0o444 : (e.mode ? e.mode & 0o777 : 0o644);
+      await fsp.chmod(tmp, mode);
+      await fsp.rename(tmp, full);
+    } catch (err) {
+      await fsp.rm(tmp, { force: true }).catch(() => {});
+      throw err;
+    }
+  };
+
+  // Bounded concurrency so a large tree does not open hundreds of sockets.
+  let next = 0;
+  const worker = async () => {
+    while (true) {
+      const i = next++;
+      if (i >= files.length) return;
+      await download(files[i]);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(4, files.length || 1) }, worker));
+
+  for (const l of links) {
+    const full = workspaceFull(workspaceDir, l.path);
+    const target = String(l.target || "");
+    const resolved = path.resolve(path.dirname(full), target);
+    if (resolved !== workspaceDir && !resolved.startsWith(workspaceDir + path.sep)) {
+      continue; // never create a symlink that escapes the workspace
+    }
+    await fsp.mkdir(path.dirname(full), { recursive: true });
+    await fsp.rm(full, { recursive: true, force: true });
+    await fsp.symlink(target, full).catch(() => {});
+  }
+
+  // Lock the reserved .workspace tree read-only after all writes are done.
+  for (const d of dirs.filter((x) => x.path === ".workspace" || x.path.startsWith(".workspace/"))) {
+    await fsp.chmod(workspaceFull(workspaceDir, d.path), 0o555).catch(() => {});
+  }
+  return { ok: true, entries: entries.length, bytes: totalBytes };
+}
+
+async function hashFile(full) {
+  return await new Promise((resolve, reject) => {
+    const h = crypto.createHash("sha256");
+    const rs = fs.createReadStream(full);
+    rs.on("error", reject);
+    rs.on("data", (c) => h.update(c));
+    rs.on("end", () => resolve(h.digest("hex")));
+  });
+}
+
+async function dehydrateWorkspace(payload) {
+  const workspaceDir = path.resolve(payload.workspace || BASE_DIR);
+  await fsp.mkdir(workspaceDir, { recursive: true });
+  const manifest = await fetchWorkspaceManifest(payload);
+  const baseByPath = new Map();
+  const knownShas = new Set();
+  for (const e of manifest.entries || []) {
+    baseByPath.set(e.path, e);
+    if (e.sha256) knownShas.add(e.sha256);
+  }
+
+  const base = String(payload.base_url || "").replace(/\/+$/, "");
+  const wsID = encodeURIComponent(payload.workspace_id || "");
+  let uploaded = 0;
+  const entries = [];
+  let sizeBytes = 0;
+  let fileCount = 0;
+
+  const ensureBlob = async (sha, full) => {
+    if (knownShas.has(sha)) return;
+    const head = await fetch(`${base}/internal/workspaces/${wsID}/blobs/${sha}`, {
+      method: "HEAD",
+      headers: syncHeaders(payload.token),
+    });
+    if (head.status === 404) {
+      const res = await fetch(`${base}/internal/workspaces/${wsID}/blobs/${sha}`, {
+        method: "PUT",
+        headers: syncHeaders(payload.token, { "Content-Type": "application/octet-stream" }),
+        body: Readable.toWeb(fs.createReadStream(full)),
+        duplex: "half",
+      });
+      if (!res.ok) {
+        const text = await res.text().catch(() => "");
+        throw new Error(`upload blob ${sha.slice(0, 12)}: HTTP ${res.status} ${text.slice(0, 200)}`);
+      }
+      uploaded++;
+    } else if (!head.ok) {
+      throw new Error(`check blob ${sha.slice(0, 12)}: HTTP ${head.status}`);
+    }
+    knownShas.add(sha);
+  };
+
+  const walk = async (dirFull, dirRel) => {
+    const list = await fsp.readdir(dirFull, { withFileTypes: true });
+    for (const d of list) {
+      const rel = dirRel ? `${dirRel}/${d.name}` : d.name;
+      if (isIgnoredWorkspacePath(rel)) continue;
+      const full = path.join(dirFull, d.name);
+      const lst = await fsp.lstat(full);
+      if (lst.isSymbolicLink()) {
+        const target = await fsp.readlink(full);
+        entries.push({ path: rel, type: "symlink", mode: lst.mode & 0o777, target });
+        continue;
+      }
+      if (lst.isDirectory()) {
+        entries.push({ path: rel, type: "dir", mode: lst.mode & 0o777 });
+        await walk(full, rel);
+        continue;
+      }
+      if (!lst.isFile()) continue;
+      const sha = await hashFile(full);
+      const mode = lst.mode & 0o777;
+      const entry = { path: rel, type: "file", size: lst.size, mode, sha256: sha };
+      const prev = baseByPath.get(rel);
+      if (!(prev && prev.type === "file" && prev.sha256 === sha && prev.size === lst.size && prev.mode === mode)) {
+        await ensureBlob(sha, full);
+      }
+      entries.push(entry);
+      sizeBytes += lst.size;
+      fileCount++;
+    }
+  };
+  await walk(workspaceDir, "");
+
+  entries.sort((a, b) => a.path.localeCompare(b.path));
+  return { ok: true, entries, size_bytes: sizeBytes, file_count: fileCount, uploaded };
+}
+
+async function handleWorkspaceSync(pathname, req, res) {
+  const raw = await readBody(req);
+  let payload = {};
+  try {
+    payload = raw.length ? JSON.parse(raw.toString("utf8")) : {};
+  } catch {
+    return send(res, 400, { message: "invalid JSON body" });
+  }
+  if (!payload.workspace_id || !payload.base_url || !payload.token) {
+    return send(res, 400, { message: "workspace_id, base_url and token are required" });
+  }
+  try {
+    if (pathname === "/v1/workspace/hydrate") {
+      const out = await hydrateWorkspace(payload);
+      return send(res, 200, out);
+    }
+    const out = await dehydrateWorkspace(payload);
+    return send(res, 200, out);
+  } catch (err) {
+    console.error(`[workspace-sync] ${pathname}: ${err?.stack || err}`);
+    return send(res, 500, { ok: false, message: String(err?.message || err) });
+  }
+}
+
 const server = http.createServer(async (req, res) => {
   touch();
   const url = new URL(req.url, "http://localhost");
@@ -309,6 +569,10 @@ const server = http.createServer(async (req, res) => {
       const limit = payload.timeout_seconds > 0 ? Math.min(EXEC_TIMEOUT_MS, payload.timeout_seconds * 1000) : EXEC_TIMEOUT_MS;
       console.error(`[exec_stream] ${JSON.stringify(command.slice(0, 120))}`);
       return streamCommand(res, command, limit);
+    }
+
+    if (req.method === "POST" && (pathname === "/v1/workspace/hydrate" || pathname === "/v1/workspace/dehydrate")) {
+      return handleWorkspaceSync(pathname, req, res);
     }
 
     // Structured agent turn: JSON in, Canonical NDJSON out. This is the

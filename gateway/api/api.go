@@ -16,6 +16,7 @@ import (
 	"gateway/contracts"
 	"gateway/directory"
 	"gateway/store"
+	wsstore "gateway/workspace"
 )
 
 // Dispatcher runs a queued turn in a Sandbox. Implementations must return
@@ -29,6 +30,7 @@ type API struct {
 	Store      store.Store
 	Broker     broker.Broker
 	Directory  directory.Store
+	Workspaces wsstore.Store
 	Dispatcher Dispatcher
 	Now        func() time.Time
 }
@@ -55,6 +57,16 @@ func (a *API) Handler() http.Handler {
 	mux.HandleFunc("DELETE /v1/tenants/{id}/members/{userId}", a.removeMember)
 	mux.HandleFunc("GET /v1/agents", a.listAgents)
 	mux.HandleFunc("POST /v1/identity/feishu/code", a.createFeishuCode)
+	mux.HandleFunc("GET /v1/workspaces", a.listWorkspaces)
+	mux.HandleFunc("POST /v1/workspaces", a.createWorkspace)
+	mux.HandleFunc("GET /v1/workspaces/{id}", a.getWorkspace)
+	mux.HandleFunc("PATCH /v1/workspaces/{id}", a.updateWorkspace)
+	mux.HandleFunc("DELETE /v1/workspaces/{id}", a.deleteWorkspace)
+	mux.HandleFunc("GET /v1/workspaces/{id}/files", a.listWorkspaceFiles)
+	mux.HandleFunc("POST /v1/workspaces/{id}/files/{path...}", a.uploadWorkspaceFile)
+	mux.HandleFunc("GET /v1/workspaces/{id}/files/{path...}", a.downloadWorkspaceFile)
+	mux.HandleFunc("GET /v1/workspaces/{id}/archive", a.archiveWorkspace)
+	mux.HandleFunc("POST /v1/workspaces/{id}/feishu/code", a.createWorkspaceFeishuCode)
 	mux.HandleFunc("GET /v1/sessions", a.listSessions)
 	mux.HandleFunc("POST /v1/sessions", a.createSession)
 	mux.HandleFunc("GET /v1/sessions/{id}", a.getSession)
@@ -86,22 +98,47 @@ func (a *API) createSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	workspaceID := strings.TrimSpace(req.WorkspaceID)
+	if workspaceID == "" {
+		ws, err := a.Store.EnsureDefaultWorkspace(r.Context(), p.TenantID, p.UserID)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "default workspace: "+err.Error())
+			return
+		}
+		workspaceID = ws.ID
+	} else {
+		ws, err := a.Store.GetWorkspace(r.Context(), p.TenantID, workspaceID)
+		if errors.Is(err, store.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "workspace not found")
+			return
+		}
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "get workspace: "+err.Error())
+			return
+		}
+		if ws.Status == "deleted" {
+			writeErr(w, http.StatusNotFound, "workspace not found")
+			return
+		}
+	}
+
 	now := a.now()
 	s := contracts.Session{
-		ID:        "sess_" + store.NewID()[:16],
-		TenantID:  p.TenantID,
-		AgentID:   req.AgentID,
-		OwnerID:   p.UserID,
-		Status:    contracts.SessionCreated,
-		Title:     req.Title,
-		CreatedAt: now,
-		UpdatedAt: now,
+		ID:          "sess_" + store.NewID()[:16],
+		TenantID:    p.TenantID,
+		AgentID:     req.AgentID,
+		OwnerID:     p.UserID,
+		WorkspaceID: workspaceID,
+		Status:      contracts.SessionCreated,
+		Title:       req.Title,
+		CreatedAt:   now,
+		UpdatedAt:   now,
 	}
 	if err := a.Store.CreateSession(r.Context(), s); err != nil {
 		writeErr(w, http.StatusInternalServerError, "create session: "+err.Error())
 		return
 	}
-	writeJSON(w, http.StatusCreated, contracts.CreateSessionResponse{SessionID: s.ID, Status: s.Status})
+	writeJSON(w, http.StatusCreated, contracts.CreateSessionResponse{SessionID: s.ID, Status: s.Status, WorkspaceID: s.WorkspaceID})
 }
 
 func (a *API) getSession(w http.ResponseWriter, r *http.Request) {
@@ -149,12 +186,19 @@ func (a *API) submitTurn(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "message.parts is required")
 		return
 	}
-	if _, err := a.Store.GetSession(r.Context(), p.TenantID, id); errors.Is(err, store.ErrNotFound) {
+	sess, err := a.Store.GetSession(r.Context(), p.TenantID, id)
+	if errors.Is(err, store.ErrNotFound) {
 		writeErr(w, http.StatusNotFound, "session not found")
 		return
 	} else if err != nil {
 		writeErr(w, http.StatusInternalServerError, "get session: "+err.Error())
 		return
+	}
+	if sess.WorkspaceID != "" {
+		if lease, err := a.Store.GetWorkspaceLease(r.Context(), sess.WorkspaceID); err == nil && lease.ExpiresAt.After(a.now()) {
+			writeErr(w, http.StatusConflict, "workspace is busy with another turn")
+			return
+		}
 	}
 	if _, err := a.Store.ActiveTurn(r.Context(), p.TenantID, id); err == nil {
 		writeErr(w, http.StatusConflict, "a turn is already active")
@@ -185,7 +229,7 @@ func (a *API) submitTurn(w http.ResponseWriter, r *http.Request) {
 		Kind: contracts.EventTurnQueued, Data: data,
 	}
 
-	ev, err := a.Store.SubmitTurn(r.Context(), turn, msg, ev)
+	ev, err = a.Store.SubmitTurn(r.Context(), turn, msg, ev)
 	switch {
 	case errors.Is(err, store.ErrConflict):
 		writeErr(w, http.StatusConflict, "duplicate client_msg_id")
@@ -216,12 +260,19 @@ func (a *API) events(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
-	if _, err := a.Store.GetSession(r.Context(), p.TenantID, id); errors.Is(err, store.ErrNotFound) {
+	sess, err := a.Store.GetSession(r.Context(), p.TenantID, id)
+	if errors.Is(err, store.ErrNotFound) {
 		writeErr(w, http.StatusNotFound, "session not found")
 		return
 	} else if err != nil {
 		writeErr(w, http.StatusInternalServerError, "get session: "+err.Error())
 		return
+	}
+	if sess.WorkspaceID != "" {
+		if lease, err := a.Store.GetWorkspaceLease(r.Context(), sess.WorkspaceID); err == nil && lease.ExpiresAt.After(a.now()) {
+			writeErr(w, http.StatusConflict, "workspace is busy with another turn")
+			return
+		}
 	}
 
 	flusher, ok := w.(http.Flusher)

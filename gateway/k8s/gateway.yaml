@@ -39,6 +39,28 @@ roleRef:
   kind: Role
   name: ccs-gateway
 ---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: ccs-gateway-snapshots
+  namespace: default
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 2Gi
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: ccs-gateway-workspaces
+  namespace: default
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 10Gi
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -48,6 +70,9 @@ metadata:
     app: ccs-gateway
 spec:
   replicas: 1
+  # Snapshots live on an RWO volume; never run two gateway pods on it at once.
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: ccs-gateway
@@ -148,6 +173,8 @@ spec:
             - "-llm-addr=:18080"
             - "-llm-url=http://ccs-gateway.default.svc:18080"
             - "-snapshot-dir=/snapshots"
+            - "-workspace-dir=/snapshots/workspaces"
+            - "-workspace-url=http://ccs-gateway.default.svc:8080"
           ports:
             - containerPort: 8080
             - containerPort: 18080
@@ -161,6 +188,8 @@ spec:
           volumeMounts:
             - name: snapshots
               mountPath: /snapshots
+            - name: workspaces
+              mountPath: /snapshots/workspaces
           resources:
             requests:
               cpu: "50m"
@@ -169,7 +198,11 @@ spec:
               memory: "512Mi"
       volumes:
         - name: snapshots
-          emptyDir: {}
+          persistentVolumeClaim:
+            claimName: ccs-gateway-snapshots
+        - name: workspaces
+          persistentVolumeClaim:
+            claimName: ccs-gateway-workspaces
 ---
 apiVersion: v1
 kind: Service

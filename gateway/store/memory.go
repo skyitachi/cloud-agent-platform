@@ -12,25 +12,31 @@ import (
 // Memory is an in-process Store used by tests and local development. It is
 // not safe for multi-replica use; Postgres is the production implementation.
 type Memory struct {
-	mu        sync.RWMutex
-	sessions  map[string]contracts.Session
-	turns     map[string]contracts.Turn
-	messages  map[string][]contracts.Message
-	events    map[string][]contracts.Event
-	snapshots map[string][]Snapshot
-	versions  map[string]SessionVersion
-	leases    map[string]Lease
+	mu              sync.RWMutex
+	sessions        map[string]contracts.Session
+	turns           map[string]contracts.Turn
+	messages        map[string][]contracts.Message
+	events          map[string][]contracts.Event
+	snapshots       map[string][]Snapshot
+	versions        map[string]SessionVersion
+	leases          map[string]Lease
+	workspaces      map[string]contracts.Workspace
+	workspaceSnaps  map[string][]contracts.WorkspaceSnapshot
+	workspaceLeases map[string]contracts.WorkspaceLease
 }
 
 func NewMemory() *Memory {
 	return &Memory{
-		sessions:  map[string]contracts.Session{},
-		turns:     map[string]contracts.Turn{},
-		messages:  map[string][]contracts.Message{},
-		events:    map[string][]contracts.Event{},
-		snapshots: map[string][]Snapshot{},
-		versions:  map[string]SessionVersion{},
-		leases:    map[string]Lease{},
+		sessions:        map[string]contracts.Session{},
+		turns:           map[string]contracts.Turn{},
+		messages:        map[string][]contracts.Message{},
+		events:          map[string][]contracts.Event{},
+		snapshots:       map[string][]Snapshot{},
+		versions:        map[string]SessionVersion{},
+		leases:          map[string]Lease{},
+		workspaces:      map[string]contracts.Workspace{},
+		workspaceSnaps:  map[string][]contracts.WorkspaceSnapshot{},
+		workspaceLeases: map[string]contracts.WorkspaceLease{},
 	}
 }
 
@@ -249,7 +255,11 @@ func (m *Memory) CommitTurn(_ context.Context, c TurnCommit) error {
 	if !hasVersion {
 		cur = SessionVersion{SessionID: c.SessionID, TenantID: c.TenantID}
 	}
-	if c.ExpectedWorkspaceVersion != cur.WorkspaceVersion ||
+	if c.WorkspaceID != "" {
+		if c.ExpectedCheckpointVersion != cur.CheckpointVersion {
+			return ErrConflict
+		}
+	} else if c.ExpectedWorkspaceVersion != cur.WorkspaceVersion ||
 		c.ExpectedCheckpointVersion != cur.CheckpointVersion {
 		return ErrConflict
 	}
@@ -289,7 +299,42 @@ func (m *Memory) CommitTurn(_ context.Context, c TurnCommit) error {
 	}
 	sort.Slice(m.events[k], func(i, j int) bool { return m.events[k][i].Seq < m.events[k][j].Seq })
 
-	if c.WorkspaceSnapshot != nil {
+	if c.WorkspaceID != "" {
+		wk := key(c.TenantID, c.WorkspaceID)
+		ws, ok := m.workspaces[wk]
+		if !ok || ws.Status != "active" && ws.Status != "" {
+			return ErrNotFound
+		}
+		if ws.CurrentVersion != c.ExpectedWorkspaceVersion {
+			return ErrConflict
+		}
+		if c.WorkspaceFencingToken != 0 {
+			if lease, ok := m.workspaceLeases[c.WorkspaceID]; ok && lease.FencingToken != c.WorkspaceFencingToken {
+				return ErrConflict
+			}
+		}
+		if ws.QuotaBytes > 0 && c.WorkspaceSizeBytes > ws.QuotaBytes {
+			return ErrConflict
+		}
+		snap := contracts.WorkspaceSnapshot{
+			ID:           "wss_" + NewID()[:16],
+			TenantID:     c.TenantID,
+			WorkspaceID:  c.WorkspaceID,
+			Version:      ws.CurrentVersion + 1,
+			ManifestURI:  c.WorkspaceManifestURI,
+			SizeBytes:    c.WorkspaceSizeBytes,
+			FileCount:    c.WorkspaceFileCount,
+			FencingToken: c.WorkspaceFencingToken,
+			TurnID:       c.TurnID,
+			CreatedAt:    time.Now().UTC(),
+		}
+		m.workspaceSnaps[wk] = append(m.workspaceSnaps[wk], snap)
+		ws.CurrentVersion = snap.Version
+		ws.CurrentSnapshotID = snap.ID
+		ws.UsedBytes = snap.SizeBytes
+		ws.UpdatedAt = snap.CreatedAt
+		m.workspaces[wk] = ws
+	} else if c.WorkspaceSnapshot != nil {
 		s := *c.WorkspaceSnapshot
 		if s.Version <= 0 {
 			s.Version = cur.WorkspaceVersion + 1
@@ -515,4 +560,280 @@ func (m *Memory) ActiveTurn(_ context.Context, tenantID, sessionID string) (cont
 		return contracts.Turn{}, ErrNotFound
 	}
 	return *latest, nil
+}
+
+// ---- Workspace methods ----
+
+func (m *Memory) CreateWorkspace(_ context.Context, w contracts.Workspace) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := time.Now().UTC()
+	if w.CreatedAt.IsZero() {
+		w.CreatedAt = now
+	}
+	if w.UpdatedAt.IsZero() {
+		w.UpdatedAt = w.CreatedAt
+	}
+	if w.Status == "" {
+		w.Status = "active"
+	}
+	if w.QuotaBytes <= 0 {
+		w.QuotaBytes = 2 << 30
+	}
+	for _, existing := range m.workspaces {
+		if existing.TenantID == w.TenantID && existing.Slug == w.Slug && existing.Status != "deleted" {
+			return ErrConflict
+		}
+	}
+	k := key(w.TenantID, w.ID)
+	if _, ok := m.workspaces[k]; ok {
+		return ErrConflict
+	}
+	m.workspaces[k] = w
+	return nil
+}
+
+func (m *Memory) GetWorkspace(_ context.Context, tenantID, workspaceID string) (contracts.Workspace, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	w, ok := m.workspaces[key(tenantID, workspaceID)]
+	if !ok || w.Status == "deleted" {
+		return contracts.Workspace{}, ErrNotFound
+	}
+	return w, nil
+}
+
+func (m *Memory) GetWorkspaceBySlug(_ context.Context, tenantID, slug string) (contracts.Workspace, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, w := range m.workspaces {
+		if w.TenantID == tenantID && w.Slug == slug && w.Status != "deleted" {
+			return w, nil
+		}
+	}
+	return contracts.Workspace{}, ErrNotFound
+}
+
+func (m *Memory) ListWorkspaces(_ context.Context, tenantID string) ([]contracts.Workspace, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var out []contracts.Workspace
+	for _, w := range m.workspaces {
+		if w.TenantID == tenantID && w.Status != "deleted" {
+			out = append(out, w)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Slug == "default" {
+			return true
+		}
+		if out[j].Slug == "default" {
+			return false
+		}
+		return out[i].UpdatedAt.After(out[j].UpdatedAt)
+	})
+	return out, nil
+}
+
+func (m *Memory) UpdateWorkspaceName(_ context.Context, tenantID, workspaceID, name string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k := key(tenantID, workspaceID)
+	w, ok := m.workspaces[k]
+	if !ok || w.Status == "deleted" {
+		return ErrNotFound
+	}
+	w.Name = name
+	w.UpdatedAt = time.Now().UTC()
+	m.workspaces[k] = w
+	return nil
+}
+
+func (m *Memory) DeleteWorkspace(_ context.Context, tenantID, workspaceID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k := key(tenantID, workspaceID)
+	w, ok := m.workspaces[k]
+	if !ok || w.Status == "deleted" {
+		return ErrNotFound
+	}
+	if lease, ok := m.workspaceLeases[workspaceID]; ok && lease.ExpiresAt.After(time.Now()) {
+		return ErrConflict
+	}
+	w.Status = "deleted"
+	w.UpdatedAt = time.Now().UTC()
+	m.workspaces[k] = w
+	return nil
+}
+
+func (m *Memory) EnsureDefaultWorkspace(_ context.Context, tenantID, ownerID string) (contracts.Workspace, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, w := range m.workspaces {
+		if w.TenantID == tenantID && w.Slug == "default" && w.Status != "deleted" {
+			return w, nil
+		}
+	}
+	id := "ws_" + NewID()[:16]
+	now := time.Now().UTC()
+	w := contracts.Workspace{
+		ID: id, TenantID: tenantID, OwnerID: ownerID, Name: "默认工作区",
+		Slug: "default", Status: "active", QuotaBytes: 2 << 30,
+		CreatedAt: now, UpdatedAt: now,
+	}
+	m.workspaces[key(tenantID, id)] = w
+	return w, nil
+}
+
+func (m *Memory) SetSessionWorkspace(_ context.Context, tenantID, sessionID, workspaceID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k := key(tenantID, sessionID)
+	s, ok := m.sessions[k]
+	if !ok {
+		return ErrNotFound
+	}
+	s.WorkspaceID = workspaceID
+	s.UpdatedAt = time.Now().UTC()
+	m.sessions[k] = s
+	return nil
+}
+
+func (m *Memory) GetWorkspaceSnapshot(_ context.Context, tenantID, snapshotID string) (contracts.WorkspaceSnapshot, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, list := range m.workspaceSnaps {
+		for _, s := range list {
+			if s.TenantID == tenantID && s.ID == snapshotID {
+				return s, nil
+			}
+		}
+	}
+	return contracts.WorkspaceSnapshot{}, ErrNotFound
+}
+
+func (m *Memory) ListWorkspaceSnapshots(_ context.Context, tenantID, workspaceID string, limit int) ([]contracts.WorkspaceSnapshot, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	list := m.workspaceSnaps[key(tenantID, workspaceID)]
+	out := make([]contracts.WorkspaceSnapshot, 0, len(list))
+	for _, s := range list {
+		if s.TenantID == tenantID {
+			out = append(out, s)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Version > out[j].Version })
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+func (m *Memory) CommitWorkspaceVersion(_ context.Context, c contracts.WorkspaceVersionCommit) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k := key(c.TenantID, c.WorkspaceID)
+	w, ok := m.workspaces[k]
+	if !ok || w.Status == "deleted" {
+		return ErrNotFound
+	}
+	if w.CurrentVersion != c.ExpectedVersion {
+		return ErrConflict
+	}
+	if c.FencingToken != 0 {
+		if lease, ok := m.workspaceLeases[c.WorkspaceID]; ok && lease.FencingToken != c.FencingToken {
+			return ErrConflict
+		}
+	}
+	if w.QuotaBytes > 0 && c.SizeBytes > w.QuotaBytes {
+		return ErrConflict
+	}
+	snap := contracts.WorkspaceSnapshot{
+		ID: "wss_" + NewID()[:16], TenantID: c.TenantID, WorkspaceID: c.WorkspaceID,
+		Version: w.CurrentVersion + 1, ManifestURI: c.ManifestURI,
+		SizeBytes: c.SizeBytes, FileCount: c.FileCount,
+		FencingToken: c.FencingToken, CreatedAt: time.Now().UTC(),
+	}
+	m.workspaceSnaps[k] = append(m.workspaceSnaps[k], snap)
+	w.CurrentVersion = snap.Version
+	w.CurrentSnapshotID = snap.ID
+	w.UsedBytes = snap.SizeBytes
+	w.UpdatedAt = snap.CreatedAt
+	m.workspaces[k] = w
+	return nil
+}
+
+func (m *Memory) AcquireWorkspaceLease(_ context.Context, l contracts.WorkspaceLease) (contracts.WorkspaceLease, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := time.Now().UTC()
+	if existing, ok := m.workspaceLeases[l.WorkspaceID]; ok && existing.ExpiresAt.After(now) {
+		sameTurn := existing.SessionID == l.SessionID && existing.TurnID == l.TurnID
+		if !sameTurn {
+			return contracts.WorkspaceLease{}, ErrConflict
+		}
+		l.FencingToken = existing.FencingToken + 1
+	} else {
+		l.FencingToken = 1
+	}
+	if l.ExpiresAt.IsZero() {
+		l.ExpiresAt = now.Add(time.Minute)
+	}
+	l.UpdatedAt = now
+	m.workspaceLeases[l.WorkspaceID] = l
+	return l, nil
+}
+
+func (m *Memory) RenewWorkspaceLease(_ context.Context, workspaceID string, fencingToken int64, expiresAt time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	l, ok := m.workspaceLeases[workspaceID]
+	if !ok || l.FencingToken != fencingToken {
+		return ErrNotFound
+	}
+	l.ExpiresAt = expiresAt
+	l.UpdatedAt = time.Now().UTC()
+	m.workspaceLeases[workspaceID] = l
+	return nil
+}
+
+func (m *Memory) ReleaseWorkspaceLease(_ context.Context, workspaceID string, fencingToken int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if l, ok := m.workspaceLeases[workspaceID]; ok && (fencingToken == 0 || l.FencingToken == fencingToken) {
+		delete(m.workspaceLeases, workspaceID)
+	}
+	return nil
+}
+
+func (m *Memory) GetWorkspaceLease(_ context.Context, workspaceID string) (contracts.WorkspaceLease, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	l, ok := m.workspaceLeases[workspaceID]
+	if !ok {
+		return contracts.WorkspaceLease{}, ErrNotFound
+	}
+	return l, nil
+}
+
+func (m *Memory) RecoverStaleState(_ context.Context) (int, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := time.Now().UTC()
+	n := 0
+	for k, t := range m.turns {
+		if t.Status == contracts.TurnQueued || t.Status == contracts.TurnRunning {
+			t.Status = contracts.TurnFailed
+			t.FinishedAt = &now
+			m.turns[k] = t
+			n++
+		}
+	}
+	for k := range m.workspaceLeases {
+		delete(m.workspaceLeases, k)
+	}
+	for k := range m.leases {
+		delete(m.leases, k)
+	}
+	return n, nil
 }

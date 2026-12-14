@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -32,6 +33,7 @@ import (
 	sandboxmanager "gateway/sandbox"
 	"gateway/snapshot"
 	sessionstore "gateway/store"
+	"gateway/workspace"
 
 	"sigs.k8s.io/agent-sandbox/clients/go/sandbox"
 )
@@ -64,6 +66,8 @@ func main() {
 	llmURL := flag.String("llm-url", "", "base URL the sandbox uses to reach the LLM proxy")
 	llmTokenTTL := flag.Duration("llm-token-ttl", 15*time.Minute, "per-turn LLM token TTL")
 	snapshotDir := flag.String("snapshot-dir", "/tmp/ccs-snapshots", "local snapshot store directory")
+	workspaceDir := flag.String("workspace-dir", "", "local workspace CAS directory (default: <snapshot-dir>/workspaces)")
+	workspaceURL := flag.String("workspace-url", "http://ccs-gateway.default.svc:8080", "gateway base URL reachable from sandbox runtime for workspace sync")
 	model := flag.String("model", strings.TrimSpace(os.Getenv("ANTHROPIC_DEFAULT_SONNET_MODEL")), "model sent to the runtime; empty uses the harness default")
 	flag.Parse()
 
@@ -102,6 +106,12 @@ func main() {
 		RouterNamespace: cfg.routerNS,
 		Connectivity:    conn,
 		ShutdownAfter:   cfg.jobTimeout + 5*time.Minute, // safety net if we die mid-job
+		// A session turn runs through the SDK's non-streaming /execute, which
+		// only sends response headers after the whole turn finishes. The SDK
+		// defaults PerAttemptTimeout to 60s, so any long turn failed with
+		// "timeout awaiting response headers". Keep it above the job cap;
+		// per-call contexts still enforce the real deadlines.
+		PerAttemptTimeout: cfg.jobTimeout + time.Minute,
 	})
 	if err != nil {
 		log.Fatalf("sandbox client: %v", err)
@@ -135,10 +145,23 @@ func main() {
 		sessionStore = sessionstore.NewMemory()
 		directoryStore = directory.NewMemory()
 	}
+	if n, err := sessionStore.RecoverStaleState(context.Background()); err != nil {
+		log.Printf("recover stale state: %v", err)
+	} else if n > 0 {
+		log.Printf("recovered %d interrupted turn(s) from previous gateway process", n)
+	}
 	sessionBroker := sessionbroker.NewMemory()
 	snapshotStore, err := snapshot.NewLocal(*snapshotDir)
 	if err != nil {
 		log.Fatalf("snapshot store: %v", err)
+	}
+	wsDir := *workspaceDir
+	if wsDir == "" {
+		wsDir = filepath.Join(*snapshotDir, "workspaces")
+	}
+	workspaceStore, err := workspace.NewLocal(wsDir)
+	if err != nil {
+		log.Fatalf("workspace store: %v", err)
 	}
 
 	llmIssuer := llmproxy.NewIssuerFromEnv()
@@ -155,17 +178,22 @@ func main() {
 		}()
 	}
 
+	hostname, _ := os.Hostname()
+	holderID := hostname + "-" + sessionstore.NewID()[:8]
 	manager := sandboxmanager.New(client, sessionStore, sessionBroker, sandboxmanager.Config{
-		Pool:        cfg.pool,
-		Namespace:   cfg.namespace,
-		Harness:     cfg.harness,
-		TurnTimeout: cfg.jobTimeout,
-		ClaimTTL:    30 * time.Minute,
-		LLMBaseURL:  *llmURL,
-		Issuer:      llmIssuer,
-		LLMTokenTTL: *llmTokenTTL,
-		Snapshots:   snapshotStore,
-		Model:       *model,
+		Pool:         cfg.pool,
+		Namespace:    cfg.namespace,
+		Harness:      cfg.harness,
+		TurnTimeout:  cfg.jobTimeout,
+		ClaimTTL:     30 * time.Minute,
+		LLMBaseURL:   *llmURL,
+		Issuer:       llmIssuer,
+		LLMTokenTTL:  *llmTokenTTL,
+		Snapshots:    snapshotStore,
+		Workspaces:   workspaceStore,
+		WorkspaceURL: *workspaceURL,
+		HolderID:     holderID,
+		Model:        *model,
 	})
 
 	feishuBot := feishu.New(feishu.Config{
@@ -201,10 +229,15 @@ func main() {
 		sapi := sessionapi.New(sessionStore, sessionBroker)
 		sapi.Dispatcher = manager
 		sapi.Directory = directoryStore
+		sapi.Workspaces = workspaceStore
 		sessionHandler = auth.Middleware(authenticator)(sapi.TenantMiddleware(sapi.Handler()))
 		// The legacy /v1/jobs routes above are more specific and still win.
 		mux.Handle("/v1/", sessionHandler)
 	}
+
+	// Internal workspace CAS sync endpoints (per-turn bearer token auth).
+	internalWS := &workspace.InternalHandler{Store: workspaceStore, State: sessionStore, Issuer: llmIssuer}
+	mux.Handle("/internal/", internalWS.Handler())
 
 	// Web chat UI, same origin. The browser calls /api/* and this process
 	// injects the server-side API key, so the key never reaches the browser.
