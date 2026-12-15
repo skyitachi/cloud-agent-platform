@@ -23,6 +23,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -33,6 +34,7 @@ import (
 	"gateway/directory"
 	"gateway/llmproxy"
 	"gateway/maintenance"
+	"gateway/metrics"
 	sandboxmanager "gateway/sandbox"
 	"gateway/snapshot"
 	sessionstore "gateway/store"
@@ -73,6 +75,16 @@ func main() {
 	llmTokenTTL := flag.Duration("llm-token-ttl", 15*time.Minute, "per-turn LLM token TTL")
 	snapshotDir := flag.String("snapshot-dir", "/tmp/ccs-snapshots", "local snapshot store directory")
 	workspaceDir := flag.String("workspace-dir", "", "local workspace CAS directory (default: <snapshot-dir>/workspaces)")
+	workspaceBackend := flag.String("workspace-backend", "local", "workspace store backend: local|s3")
+	snapshotBackend := flag.String("snapshot-backend", "local", "snapshot store backend: local|s3")
+	s3Endpoint := flag.String("s3-endpoint", os.Getenv("CCS_S3_ENDPOINT"), "S3/MinIO endpoint host:port or URL")
+	s3Bucket := flag.String("s3-bucket", os.Getenv("CCS_S3_BUCKET"), "S3/MinIO bucket")
+	s3AccessKey := flag.String("s3-access-key", os.Getenv("CCS_S3_ACCESS_KEY"), "S3 access key")
+	s3SecretKey := flag.String("s3-secret-key", os.Getenv("CCS_S3_SECRET_KEY"), "S3 secret key")
+	s3Region := flag.String("s3-region", os.Getenv("CCS_S3_REGION"), "S3 region")
+	s3Prefix := flag.String("s3-prefix", os.Getenv("CCS_S3_PREFIX"), "S3 key prefix (default ccs)")
+	s3UseSSL := flag.Bool("s3-use-ssl", strings.EqualFold(os.Getenv("CCS_S3_USE_SSL"), "1") || strings.EqualFold(os.Getenv("CCS_S3_USE_SSL"), "true"), "use HTTPS for S3")
+	s3AutoCreate := flag.Bool("s3-auto-create-bucket", false, "create S3 bucket if missing")
 	workspaceURL := flag.String("workspace-url", "http://ccs-gateway.default.svc:8080", "gateway base URL reachable from sandbox runtime for workspace sync")
 	workspaceGCInterval := flag.Duration("workspace-gc-interval", 10*time.Minute, "workspace snapshot/blob GC interval; 0 disables")
 	workspaceKeepVersions := flag.Int("workspace-keep-versions", 20, "number of recent workspace manifest versions to keep")
@@ -80,6 +92,9 @@ func main() {
 	workspaceRetention := flag.Duration("workspace-retention", 7*24*time.Hour, "soft-deleted workspace retention before automatic purge; 0 disables")
 	model := flag.String("model", strings.TrimSpace(os.Getenv("ANTHROPIC_DEFAULT_SONNET_MODEL")), "model sent to the runtime; empty uses the harness default")
 	flag.Parse()
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
 
 	upstream := strings.TrimSpace(*llmUpstream)
 	if upstream == "" {
@@ -148,6 +163,11 @@ func main() {
 			log.Fatalf("session store: %v", err)
 		}
 		defer pg.Close()
+		if applied, err := sessionstore.RunMigrations(context.Background(), pg.Pool()); err != nil {
+			log.Fatalf("database migrations: %v", err)
+		} else if applied > 0 {
+			log.Printf("database migrations: applied %d migration(s)", applied)
+		}
 		sessionStore = pg
 		directoryStore = directory.New(pg.Pool())
 	} else {
@@ -160,18 +180,52 @@ func main() {
 	} else if n > 0 {
 		log.Printf("reaped %d stale running turn(s) with expired workspace lease", n)
 	}
-	sessionBroker := sessionbroker.NewMemory()
-	snapshotStore, err := snapshot.NewLocal(*snapshotDir)
-	if err != nil {
-		log.Fatalf("snapshot store: %v", err)
+	sessionBroker := sessionbroker.NewStore(sessionStore, 250*time.Millisecond)
+	s3BasePrefix := strings.Trim(strings.TrimSpace(*s3Prefix), "/")
+	if s3BasePrefix == "" {
+		s3BasePrefix = "ccs"
 	}
-	wsDir := *workspaceDir
-	if wsDir == "" {
-		wsDir = filepath.Join(*snapshotDir, "workspaces")
+	var snapshotStore snapshot.Store
+	switch strings.ToLower(strings.TrimSpace(*snapshotBackend)) {
+	case "", "local":
+		snapshotStore, err = snapshot.NewLocal(*snapshotDir)
+		if err != nil {
+			log.Fatalf("snapshot store: %v", err)
+		}
+	case "s3":
+		snapshotStore, err = snapshot.NewS3(context.Background(), snapshot.S3Config{
+			Endpoint: *s3Endpoint, AccessKey: *s3AccessKey, SecretKey: *s3SecretKey,
+			Region: *s3Region, Bucket: *s3Bucket, Prefix: s3BasePrefix + "/snapshots",
+			UseSSL: *s3UseSSL, AutoCreateBucket: *s3AutoCreate,
+		})
+		if err != nil {
+			log.Fatalf("snapshot s3 store: %v", err)
+		}
+	default:
+		log.Fatalf("unknown -snapshot-backend %q", *snapshotBackend)
 	}
-	workspaceStore, err := workspace.NewLocal(wsDir)
-	if err != nil {
-		log.Fatalf("workspace store: %v", err)
+	var workspaceStore workspace.Backend
+	switch strings.ToLower(strings.TrimSpace(*workspaceBackend)) {
+	case "", "local":
+		wsDir := *workspaceDir
+		if wsDir == "" {
+			wsDir = filepath.Join(*snapshotDir, "workspaces")
+		}
+		workspaceStore, err = workspace.NewLocal(wsDir)
+		if err != nil {
+			log.Fatalf("workspace store: %v", err)
+		}
+	case "s3":
+		workspaceStore, err = workspace.NewS3(context.Background(), workspace.S3Config{
+			Endpoint: *s3Endpoint, AccessKey: *s3AccessKey, SecretKey: *s3SecretKey,
+			Region: *s3Region, Bucket: *s3Bucket, Prefix: s3BasePrefix + "/workspaces",
+			UseSSL: *s3UseSSL, AutoCreateBucket: *s3AutoCreate,
+		})
+		if err != nil {
+			log.Fatalf("workspace s3 store: %v", err)
+		}
+	default:
+		log.Fatalf("unknown -workspace-backend %q", *workspaceBackend)
 	}
 
 	llmIssuer := llmproxy.NewIssuerFromEnv()
@@ -224,17 +278,32 @@ func main() {
 		TurnTimeout:       cfg.jobTimeout,
 	}, directoryStore, sessionStore, sessionBroker, manager)
 	if feishuBot.Enabled() {
-		go func() {
-			if err := feishuBot.Start(context.Background()); err != nil {
+		runAsLeader(ctx, sessionStore, "ccs-feishu-bot", func(lctx context.Context) {
+			if err := feishuBot.Start(lctx); err != nil {
 				log.Printf("feishu: %v", err)
 			}
-		}()
+		})
 	}
 
+	var ready atomic.Bool
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"status": "ok"})
 	})
+	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
+		if !ready.Load() {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"status": "draining"})
+			return
+		}
+		pctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer cancel()
+		if err := sessionStore.Ping(pctx); err != nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"status": "not ready", "error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"status": "ready"})
+	})
+	mux.Handle("GET /metrics", metrics.Handler())
 	mux.HandleFunc("POST /v1/jobs", api.createJob)
 	mux.HandleFunc("GET /v1/jobs/{id}", api.getJob)
 	mux.HandleFunc("GET /v1/jobs/{id}/events", api.jobEvents)
@@ -282,7 +351,7 @@ func main() {
 
 	srv := &http.Server{
 		Addr:              cfg.addr,
-		Handler:           mux,
+		Handler:           instrumentHTTP(mux),
 		ReadHeaderTimeout: 10 * time.Second,
 		// No WriteTimeout: SSE responses are intentionally long-lived.
 	}
@@ -311,11 +380,16 @@ func main() {
 			Store: sessionStore, Workspaces: workspaceStore,
 			Snapshots: snapshotStore, Directory: directoryStore,
 		}
-		go func() {
+		runAsLeader(ctx, sessionStore, "ccs-workspace-gc", func(lctx context.Context) {
 			ticker := time.NewTicker(*workspaceGCInterval)
 			defer ticker.Stop()
-			for range ticker.C {
-				gctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			for {
+				select {
+				case <-lctx.Done():
+					return
+				case <-ticker.C:
+				}
+				gctx, cancel := context.WithTimeout(lctx, 2*time.Minute)
 				if err := runWorkspaceGC(gctx, sessionStore, workspaceStore, *workspaceKeepVersions, *workspaceGCMinAge); err != nil {
 					log.Printf("workspace gc: %v", err)
 				}
@@ -332,12 +406,10 @@ func main() {
 				}
 				cancel()
 			}
-		}()
+		})
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-
+	ready.Store(true)
 	go func() {
 		log.Printf("gateway listening on %s (pool=%s ns=%s maxConcurrent=%d)",
 			cfg.addr, cfg.pool, cfg.namespace, cfg.maxConcurrent)
@@ -347,10 +419,18 @@ func main() {
 	}()
 
 	<-ctx.Done()
-	log.Print("shutting down")
+	log.Print("shutting down: draining HTTP and active turns")
+	ready.Store(false)
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	_ = srv.Shutdown(shutdownCtx)
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		log.Printf("http shutdown: %v", err)
+	}
+	if err := manager.Wait(shutdownCtx); err != nil {
+		log.Printf("turn drain incomplete: %v", err)
+	} else {
+		log.Print("all active turns drained")
+	}
 }
 
 type api struct {
@@ -498,4 +578,58 @@ func storeReaper(s *store) {
 func init() {
 	log.SetOutput(os.Stderr)
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (r *statusRecorder) WriteHeader(code int) {
+	r.status = code
+	r.ResponseWriter.WriteHeader(code)
+}
+
+func (r *statusRecorder) Flush() {
+	if f, ok := r.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func instrumentHTTP(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		next.ServeHTTP(rec, r)
+		metrics.CounterAdd("ccs_http_requests_total", "HTTP requests handled by the gateway", 1)
+		if rec.status >= 500 {
+			metrics.CounterAdd("ccs_http_5xx_total", "HTTP 5xx responses", 1)
+		}
+	})
+}
+
+// runAsLeader acquires a PostgreSQL advisory lock so singleton background work
+// (Feishu long connection, GC/retention) runs on only one gateway replica and
+// fails over if that replica exits.
+func runAsLeader(ctx context.Context, st sessionstore.Store, name string, fn func(context.Context)) {
+	go func() {
+		for {
+			if ctx.Err() != nil {
+				return
+			}
+			release, ok, err := st.AcquireLeaderLock(ctx, name)
+			if err != nil {
+				log.Printf("leader %s: %v", name, err)
+			} else if ok {
+				log.Printf("leader %s: acquired", name)
+				fn(ctx)
+				release()
+				log.Printf("leader %s: released", name)
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(10 * time.Second):
+			}
+		}
+	}()
 }

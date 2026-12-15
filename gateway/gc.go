@@ -12,7 +12,7 @@ import (
 // runWorkspaceGC prunes old workspace snapshot rows/manifests and sweeps
 // unreferenced blobs. Keep at least 1 version so the current pointer stays
 // valid.
-func runWorkspaceGC(ctx context.Context, st sessionstore.Store, wsStore *workspace.Local, keep int, minAge time.Duration) error {
+func runWorkspaceGC(ctx context.Context, st sessionstore.Store, wsStore workspace.Backend, keep int, minAge time.Duration) error {
 	if keep < 1 {
 		keep = 1
 	}

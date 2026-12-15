@@ -1363,3 +1363,20 @@ func (m *Memory) UsageTotalsSince(_ context.Context, tenantID string, since time
 	}
 	return out, nil
 }
+
+func (m *Memory) Ping(_ context.Context) error { return nil }
+
+func (m *Memory) LookupSessionTenant(_ context.Context, sessionID string) (string, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, s := range m.sessions {
+		if s.ID == sessionID {
+			return s.TenantID, nil
+		}
+	}
+	return "", ErrNotFound
+}
+
+func (m *Memory) AcquireLeaderLock(_ context.Context, name string) (func(), bool, error) {
+	return func() {}, true, nil
+}

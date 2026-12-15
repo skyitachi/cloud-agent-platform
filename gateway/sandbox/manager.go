@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	agentsandbox "sigs.k8s.io/agent-sandbox/clients/go/sandbox"
@@ -29,6 +30,7 @@ import (
 	"gateway/broker"
 	"gateway/contracts"
 	"gateway/llmproxy"
+	"gateway/metrics"
 	"gateway/snapshot"
 	"gateway/store"
 	"gateway/workspace"
@@ -98,6 +100,8 @@ type Manager struct {
 	runsMu sync.Mutex
 	runs   map[string]*activeRun
 
+	runWG sync.WaitGroup
+
 	httpClient *http.Client
 }
 
@@ -105,6 +109,8 @@ type activeRun struct {
 	cancel     context.CancelFunc
 	runtimeURL string
 }
+
+var activeTurnCount atomic.Int64
 
 // workspaceSem returns a 1-slot semaphore that serializes turns for one
 // workspace within this gateway process; PostgreSQL workspace_leases still
@@ -185,7 +191,26 @@ func (m *Manager) Dispatch(tenantID, sessionID, turnID string) {
 	}
 	m.dispatched[turnID] = true
 	m.dispatchMu.Unlock()
-	go m.runTurn(tenantID, sessionID, turnID)
+	m.runWG.Add(1)
+	go func() {
+		defer m.runWG.Done()
+		m.runTurn(tenantID, sessionID, turnID)
+	}()
+}
+
+// Wait blocks until all dispatched turns finish or ctx expires (graceful drain).
+func (m *Manager) Wait(ctx context.Context) error {
+	done := make(chan struct{})
+	go func() {
+		m.runWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (m *Manager) clearDispatch(turnID string) {
@@ -335,6 +360,13 @@ func runtimeBaseURL(sb *agentsandbox.Sandbox) string {
 }
 
 func (m *Manager) runTurn(tenantID, sessionID, turnID string) {
+	startedAt := time.Now()
+	metrics.CounterAdd("ccs_turns_started_total", "Turns started by the sandbox manager", 1)
+	metrics.GaugeSet("ccs_turns_active", "Turns currently running", activeTurnCount.Add(1))
+	defer func() {
+		metrics.GaugeSet("ccs_turns_active", "Turns currently running", activeTurnCount.Add(-1))
+		metrics.Observe("ccs_turn_duration_seconds", "End-to-end turn duration in seconds", time.Since(startedAt).Seconds())
+	}()
 	ctx, cancel := context.WithTimeout(context.Background(), m.cfg.TurnTimeout)
 	run := &activeRun{cancel: cancel}
 	m.setRun(turnID, run)
@@ -470,8 +502,10 @@ func (m *Manager) runTurn(tenantID, sessionID, turnID string) {
 		return
 	}
 
+	claimStart := time.Now()
 	sb, err := m.client.CreateSandbox(ctx, m.cfg.Pool, m.cfg.Namespace,
 		agentsandbox.WithShutdownAfter(m.cfg.ClaimTTL))
+	metrics.Observe("ccs_sandbox_claim_duration_seconds", "Sandbox claim latency in seconds", time.Since(claimStart).Seconds())
 	if err != nil {
 		m.fail(tenantID, sessionID, turnID, "claim sandbox: "+err.Error())
 		return
@@ -485,7 +519,7 @@ func (m *Manager) runTurn(tenantID, sessionID, turnID string) {
 
 	// Claiming comes after restore in the legacy flow because restore needed a
 	// sandbox handle; hydrate now happens right after the claim.
-	if err := m.hydrate(ctx, sb, sess, workspaceID, turnID); err != nil {
+	if err := m.hydrate(ctx, sb, sess, workspaceID, turnID, runtimeURL); err != nil {
 		m.fail(tenantID, sessionID, turnID, "restore snapshot: "+err.Error())
 		return
 	}
@@ -675,7 +709,7 @@ func (m *Manager) restore(ctx context.Context, sess contracts.Session, workspace
 	return ws.CurrentVersion, expectedCP, nil
 }
 
-func (m *Manager) hydrate(ctx context.Context, sb *agentsandbox.Sandbox, sess contracts.Session, workspaceID, turnID string) error {
+func (m *Manager) hydrate(ctx context.Context, sb *agentsandbox.Sandbox, sess contracts.Session, workspaceID, turnID, runtimeURL string) error {
 	if m.cfg.Snapshots == nil && m.cfg.Workspaces == nil {
 		return nil
 	}
@@ -687,16 +721,30 @@ func (m *Manager) hydrate(ctx context.Context, sb *agentsandbox.Sandbox, sess co
 			if err != nil {
 				return err
 			}
-			data, err := m.cfg.Snapshots.Get(ctx, s.S3URI)
-			if err != nil {
-				if errors.Is(err, os.ErrNotExist) {
+			var restoreErr error
+			if runtimeURL != "" {
+				rc, err := m.cfg.Snapshots.GetStream(ctx, s.S3URI)
+				if err != nil {
+					restoreErr = err
+				} else {
+					restoreErr = m.putRuntimeFile(ctx, runtimeURL, ".ccs-home.tgz", rc)
+					_ = rc.Close()
+				}
+			} else {
+				data, err := m.cfg.Snapshots.Get(ctx, s.S3URI)
+				if err != nil {
+					restoreErr = err
+				} else {
+					restoreErr = sb.Write(ctx, ".ccs-home.tgz", data, agentsandbox.WithTimeout(2*time.Minute))
+				}
+			}
+			if restoreErr != nil {
+				if errors.Is(restoreErr, os.ErrNotExist) {
 					log.Printf("[sandbox] session %s: checkpoint object %s missing, restoring empty /agent-home",
 						sess.ID, s.S3URI)
 				} else {
-					return err
+					return restoreErr
 				}
-			} else if err := sb.Write(ctx, ".ccs-home.tgz", data, agentsandbox.WithTimeout(2*time.Minute)); err != nil {
-				return err
 			}
 		}
 	}
@@ -749,6 +797,26 @@ func (m *Manager) syncToken(sess contracts.Session, turnID string) (string, erro
 	return m.cfg.Issuer.Issue(llmproxy.Claims{
 		TenantID: sess.TenantID, SessionID: sess.ID, TurnID: turnID, Scope: llmproxy.ScopeWorkspace,
 	}, ttl)
+}
+
+func (m *Manager) putRuntimeFile(ctx context.Context, baseURL, path string, body io.Reader) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut,
+		strings.TrimRight(baseURL, "/")+"/v1/files/stream?path="+url.QueryEscape(path), body)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/octet-stream")
+	resp, err := m.httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+		return fmt.Errorf("upload %s: HTTP %d: %s", path, resp.StatusCode, truncate(string(b), 200))
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	return nil
 }
 
 func (m *Manager) hydrateWorkspaceCAS(ctx context.Context, sb *agentsandbox.Sandbox, sess contracts.Session, workspaceID, turnID string) error {
@@ -889,26 +957,45 @@ func (m *Manager) workspaceCommit(ctx context.Context, sb *agentsandbox.Sandbox,
 		return fmt.Errorf("store manifest: %w", err)
 	}
 
-	// Session checkpoint (/agent-home) stays a per-session tarball.
+	// Session checkpoint (/agent-home) stays a per-session tarball, streamed
+	// directly from the sandbox runtime into the snapshot store.
 	var checkpoint *store.Snapshot
 	if m.cfg.Snapshots != nil {
 		if _, err := sb.Run(ctx, `tar -czf .ccs-home.tgz -C /agent-home .`, agentsandbox.WithTimeout(2*time.Minute)); err != nil {
 			return fmt.Errorf("tar checkpoint: %w", err)
 		}
-		home, err := sb.Read(ctx, ".ccs-home.tgz", agentsandbox.WithTimeout(2*time.Minute))
-		if err != nil {
-			return fmt.Errorf("read checkpoint: %w", err)
-		}
-		_, _ = sb.Run(ctx, `rm -f /workspace/.ccs-home.tgz`, agentsandbox.WithTimeout(30*time.Second))
 		stamp := time.Now().UTC().Format("20060102T150405.000000000Z")
-		homeURI, err := m.cfg.Snapshots.Put(ctx,
-			fmt.Sprintf("tenants/%s/sessions/%s/checkpoints/%s/%s.tgz", sess.TenantID, sess.ID, harness, stamp), home)
-		if err != nil {
-			return fmt.Errorf("store checkpoint: %w", err)
+		key := fmt.Sprintf("tenants/%s/sessions/%s/checkpoints/%s/%s.tgz", sess.TenantID, sess.ID, harness, stamp)
+		pr, pw := io.Pipe()
+		type uploadResult struct {
+			uri string
+			err error
+		}
+		uploadCh := make(chan uploadResult, 1)
+		go func() {
+			uri, err := m.cfg.Snapshots.PutStream(ctx, key, pr)
+			if err != nil {
+				_ = pr.CloseWithError(err)
+			}
+			uploadCh <- uploadResult{uri: uri, err: err}
+		}()
+		_, readErr := sb.ReadTo(ctx, ".ccs-home.tgz", pw)
+		if readErr != nil {
+			_ = pw.CloseWithError(readErr)
+		} else {
+			_ = pw.Close()
+		}
+		up := <-uploadCh
+		_, _ = sb.Run(ctx, `rm -f /workspace/.ccs-home.tgz`, agentsandbox.WithTimeout(30*time.Second))
+		if readErr != nil {
+			return fmt.Errorf("read checkpoint: %w", readErr)
+		}
+		if up.err != nil {
+			return fmt.Errorf("store checkpoint: %w", up.err)
 		}
 		checkpoint = &store.Snapshot{
 			TenantID: sess.TenantID, SessionID: sess.ID, Kind: "checkpoint",
-			HarnessType: harness, S3URI: homeURI,
+			HarnessType: harness, S3URI: up.uri,
 		}
 	}
 
@@ -1258,8 +1345,10 @@ func (m *Manager) finalizeOutcome(ctx context.Context, tenantID, sessionID, turn
 			}
 		}
 	case "canceled":
+		metrics.CounterAdd("ccs_turns_canceled_total", "Turns canceled by user", 1)
 		_ = m.store.UpdateTurnStatus(ctx, tenantID, turnID, contracts.TurnCanceled, &now)
 	case "failed":
+		metrics.CounterAdd("ccs_turns_failed_total", "Turns failed", 1)
 		_ = m.store.UpdateTurnStatus(ctx, tenantID, turnID, contracts.TurnFailed, &now)
 	default:
 		m.fail(tenantID, sessionID, turnID, "runtime ended without a terminal event")
@@ -1288,6 +1377,7 @@ func (m *Manager) fail(tenantID, sessionID, turnID, msg string) {
 	} else {
 		log.Printf("[sandbox] turn %s append failure: %v", turnID, err)
 	}
+	metrics.CounterAdd("ccs_turns_failed_total", "Turns failed", 1)
 	now := time.Now().UTC()
 	if err := m.store.UpdateTurnStatus(ctx, tenantID, turnID, contracts.TurnFailed, &now); err != nil {
 		log.Printf("[sandbox] turn %s mark failed: %v", turnID, err)

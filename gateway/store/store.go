@@ -100,7 +100,9 @@ type TurnCommit struct {
 
 // Store is the persistence contract used by the control plane.
 type Store interface {
+	Ping(ctx context.Context) error
 	CreateSession(ctx context.Context, s contracts.Session) error
+	LookupSessionTenant(ctx context.Context, sessionID string) (string, error)
 	GetSession(ctx context.Context, tenantID, sessionID string) (contracts.Session, error)
 	ListSessions(ctx context.Context, tenantID string, limit int) ([]contracts.Session, error)
 	UpdateSessionStatus(ctx context.Context, tenantID, sessionID string, status contracts.SessionStatus) error
@@ -163,6 +165,9 @@ type Store interface {
 	// RecoverStaleState clears in-flight turn/lease state left behind by a
 	// previous gateway process (P0 single-replica deployments).
 	RecoverStaleState(ctx context.Context) (int, error)
+	// AcquireLeaderLock tries a cluster-wide advisory lock (PostgreSQL). The
+	// returned release function must be called when the leader work stops.
+	AcquireLeaderLock(ctx context.Context, name string) (release func(), acquired bool, err error)
 
 	// Session/workspace lifecycle and erasure.
 	ArchiveSession(ctx context.Context, tenantID, sessionID string) error

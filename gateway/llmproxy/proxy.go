@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"gateway/metrics"
 )
 
 // Proxy forwards whitelisted LLM API paths to the real provider, injecting
@@ -65,6 +67,11 @@ func newUpstreamTransport() *http.Transport {
 }
 
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
+	metrics.CounterAdd("ccs_llm_proxy_requests_total", "LLM proxy requests", 1)
+	defer func() {
+		metrics.Observe("ccs_llm_proxy_duration_seconds", "LLM proxy request duration in seconds", time.Since(start).Seconds())
+	}()
 	token := bearerToken(r)
 	if token == "" {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
@@ -112,6 +119,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	resp, err := p.Client.Do(req)
 	if err != nil {
+		metrics.CounterAdd("ccs_llm_proxy_errors_total", "LLM proxy errors", 1)
 		log.Printf("[llmproxy] %s %s upstream error: %v", r.Method, r.URL.Path, err)
 		http.Error(w, "upstream error", http.StatusBadGateway)
 		return

@@ -1,7 +1,9 @@
 package snapshot
 
 import (
+	"bytes"
 	"context"
+	"io"
 	"testing"
 )
 
@@ -38,5 +40,26 @@ func TestLocalRejectsEscapes(t *testing.T) {
 	}
 	if _, err := s.Get(ctx, "http://example.com/x"); err == nil {
 		t.Fatal("Get accepted a non-file URI")
+	}
+}
+
+func TestLocalStreaming(t *testing.T) {
+	ctx := context.Background()
+	st, err := NewLocal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	uri, err := st.PutStream(ctx, "tenants/t/a.tgz", bytes.NewBufferString("stream-data"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rc, err := st.GetStream(ctx, uri)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := io.ReadAll(rc)
+	_ = rc.Close()
+	if string(got) != "stream-data" {
+		t.Fatalf("stream = %q", got)
 	}
 }

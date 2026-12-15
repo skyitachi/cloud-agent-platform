@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "fix/**"]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: gateway/go.mod
+          cache-dependency-path: gateway/go.sum
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Go tests and vet
+        working-directory: gateway
+        run: |
+          go test ./...
+          go vet ./...
+      - name: JS syntax checks
+        run: |
+          node --check server.mjs
+          node --check harness/claude.mjs
+          node --check gateway/web/app.js
+      - name: Shell syntax checks
+        run: |
+          bash -n k8s/deploy.sh
+          for f in deploy/fnos/*.sh; do bash -n "$f"; done

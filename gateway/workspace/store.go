@@ -49,6 +49,12 @@ type Store interface {
 	RemoveUnreferencedBlobs(ctx context.Context, tenantID string, shas []string) (int, error)
 }
 
+// Backend is a Store that also supports background GC sweeps.
+type Backend interface {
+	Store
+	Sweep(ctx context.Context, minAge time.Duration) (int, error)
+}
+
 // Hydrate/Dehydrate request/response shapes exchanged with the sandbox
 // runtime. The runtime calls the gateway's internal workspace endpoints using
 // BaseURL + Token.

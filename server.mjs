@@ -19,7 +19,7 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import crypto from "node:crypto";
-import { Readable } from "node:stream";
+import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { spawn } from "node:child_process";
 import { getHarness } from "./harness/index.mjs";
@@ -704,6 +704,32 @@ const server = http.createServer(async (req, res) => {
         "Content-Disposition": `attachment; filename="${path.basename(full)}"`,
       });
       return fs.createReadStream(full).pipe(res);
+    }
+
+    if (req.method === "PUT" && pathname === "/v1/files/stream") {
+      const rel = url.searchParams.get("path") || "";
+      if (!rel) return send(res, 400, { message: "path is required" });
+      const full = safePath(rel);
+      await fsp.mkdir(path.dirname(full), { recursive: true });
+      const tmp = full + ".ccs-stream-" + crypto.randomBytes(6).toString("hex");
+      let bytes = 0;
+      try {
+        await pipeline(
+          req,
+          new Transform({
+            transform(chunk, _enc, cb) {
+              bytes += chunk.length;
+              cb(null, chunk);
+            },
+          }),
+          fs.createWriteStream(tmp),
+        );
+        await fsp.rename(tmp, full);
+      } catch (err) {
+        await fsp.rm(tmp, { force: true }).catch(() => {});
+        return send(res, 500, { message: err.message });
+      }
+      return send(res, 200, { ok: true, path: rel, bytes });
     }
 
     if (req.method === "POST" && pathname === "/upload") {

@@ -3,8 +3,10 @@
 package snapshot
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,7 +14,9 @@ import (
 
 type Store interface {
 	Put(ctx context.Context, key string, data []byte) (uri string, err error)
+	PutStream(ctx context.Context, key string, r io.Reader) (uri string, err error)
 	Get(ctx context.Context, uri string) ([]byte, error)
+	GetStream(ctx context.Context, uri string) (io.ReadCloser, error)
 	Delete(ctx context.Context, uri string) error
 }
 
@@ -35,7 +39,11 @@ func NewLocal(dir string) (*Local, error) {
 	return &Local{dir: abs}, nil
 }
 
-func (l *Local) Put(_ context.Context, key string, data []byte) (string, error) {
+func (l *Local) Put(ctx context.Context, key string, data []byte) (string, error) {
+	return l.PutStream(ctx, key, bytes.NewReader(data))
+}
+
+func (l *Local) PutStream(_ context.Context, key string, r io.Reader) (string, error) {
 	clean := filepath.Clean(key)
 	if clean == "." || filepath.IsAbs(clean) || clean == ".." || strings.HasPrefix(clean, ".."+string(os.PathSeparator)) {
 		return "", fmt.Errorf("snapshot: invalid key %q", key)
@@ -47,11 +55,28 @@ func (l *Local) Put(_ context.Context, key string, data []byte) (string, error) 
 	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
 		return "", err
 	}
-	tmp := full + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+	tmp, err := os.CreateTemp(filepath.Dir(full), ".snapshot-*")
+	if err != nil {
 		return "", err
 	}
-	if err := os.Rename(tmp, full); err != nil {
+	tmpName := tmp.Name()
+	defer func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+	}()
+	if _, err := io.Copy(tmp, r); err != nil {
+		return "", err
+	}
+	if err := tmp.Sync(); err != nil {
+		return "", err
+	}
+	if err := tmp.Close(); err != nil {
+		return "", err
+	}
+	if err := os.Chmod(tmpName, 0o644); err != nil {
+		return "", err
+	}
+	if err := os.Rename(tmpName, full); err != nil {
 		return "", err
 	}
 	return "file://" + full, nil
@@ -70,6 +95,25 @@ func (l *Local) Get(_ context.Context, uri string) ([]byte, error) {
 		return nil, fmt.Errorf("snapshot: uri escapes root")
 	}
 	return os.ReadFile(full)
+}
+
+func (l *Local) GetStream(_ context.Context, uri string) (io.ReadCloser, error) {
+	const prefix = "file://"
+	if !strings.HasPrefix(uri, prefix) {
+		return nil, fmt.Errorf("snapshot: unsupported uri %q", uri)
+	}
+	full, err := filepath.Abs(strings.TrimPrefix(uri, prefix))
+	if err != nil {
+		return nil, err
+	}
+	if full != l.dir && !strings.HasPrefix(full, l.dir+string(os.PathSeparator)) {
+		return nil, fmt.Errorf("snapshot: uri escapes root")
+	}
+	f, err := os.Open(full)
+	if err != nil {
+		return nil, err
+	}
+	return f, nil
 }
 
 func (l *Local) Delete(_ context.Context, uri string) error {

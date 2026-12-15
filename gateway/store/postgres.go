@@ -1988,3 +1988,37 @@ func (p *Postgres) UsageTotalsSince(ctx context.Context, tenantID string, since 
 	).Scan(&t.Records, &t.InputTokens, &t.OutputTokens, &t.CacheReadTokens, &t.CacheWriteTokens)
 	return t, err
 }
+
+func (p *Postgres) Ping(ctx context.Context) error { return p.pool.Ping(ctx) }
+
+func (p *Postgres) LookupSessionTenant(ctx context.Context, sessionID string) (string, error) {
+	var tenantID string
+	err := p.pool.QueryRow(ctx, `SELECT tenant_id FROM sessions WHERE id=$1`, sessionID).Scan(&tenantID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	return tenantID, err
+}
+
+func (p *Postgres) AcquireLeaderLock(ctx context.Context, name string) (func(), bool, error) {
+	conn, err := p.pool.Acquire(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	var ok bool
+	if err := conn.QueryRow(ctx, `SELECT pg_try_advisory_lock(hashtext($1))`, name).Scan(&ok); err != nil {
+		conn.Release()
+		return nil, false, err
+	}
+	if !ok {
+		conn.Release()
+		return nil, false, nil
+	}
+	release := func() {
+		rctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, _ = conn.Exec(rctx, `SELECT pg_advisory_unlock(hashtext($1))`, name)
+		conn.Release()
+	}
+	return release, true, nil
+}
