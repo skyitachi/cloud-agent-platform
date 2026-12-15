@@ -56,6 +56,10 @@ type Config struct {
 	// HolderID identifies this gateway process in workspace leases.
 	HolderID string
 
+	// Staging tracks blobs uploaded by in-flight turns for quota and orphan
+	// cleanup (optional in tests).
+	Staging *workspace.Staging
+
 	// Model is sent to the runtime; empty uses the harness default.
 	Model string
 }
@@ -103,6 +107,26 @@ func New(client *agentsandbox.Client, st store.Store, br broker.Broker, cfg Conf
 	return &Manager{client: client, store: st, broker: br, cfg: cfg}
 }
 
+func (m *Manager) cleanupStagedUploads(tenantID, turnID string) {
+	if m.cfg.Staging == nil || m.cfg.Workspaces == nil {
+		return
+	}
+	tenant, shas := m.cfg.Staging.Take(turnID)
+	if tenant != "" {
+		tenantID = tenant
+	}
+	if len(shas) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if n, err := m.cfg.Workspaces.RemoveUnreferencedBlobs(ctx, tenantID, shas); err != nil {
+		log.Printf("[workspace] cleanup staged blobs for turn %s: %v", turnID, err)
+	} else if n > 0 {
+		log.Printf("[workspace] cleaned %d orphan staged blob(s) for turn %s", n, turnID)
+	}
+}
+
 // Dispatch runs a turn asynchronously. The HTTP handler returns 202 first.
 func (m *Manager) Dispatch(tenantID, sessionID, turnID string) {
 	go m.runTurn(tenantID, sessionID, turnID)
@@ -111,6 +135,7 @@ func (m *Manager) Dispatch(tenantID, sessionID, turnID string) {
 func (m *Manager) runTurn(tenantID, sessionID, turnID string) {
 	ctx, cancel := context.WithTimeout(context.Background(), m.cfg.TurnTimeout)
 	defer cancel()
+	defer m.cleanupStagedUploads(tenantID, turnID)
 
 	if _, err := m.store.GetTurn(ctx, tenantID, turnID); err != nil {
 		log.Printf("[sandbox] turn %s: %v", turnID, err)
@@ -630,7 +655,7 @@ func (m *Manager) workspaceCommit(ctx context.Context, sb *agentsandbox.Sandbox,
 		_, _ = sb.Run(ctx, `rm -f /workspace/.ccs-home.tgz`, agentsandbox.WithTimeout(30*time.Second))
 		stamp := time.Now().UTC().Format("20060102T150405.000000000Z")
 		homeURI, err := m.cfg.Snapshots.Put(ctx,
-			fmt.Sprintf("sessions/%s/checkpoints/%s/%s.tgz", sess.ID, harness, stamp), home)
+			fmt.Sprintf("tenants/%s/sessions/%s/checkpoints/%s/%s.tgz", sess.TenantID, sess.ID, harness, stamp), home)
 		if err != nil {
 			return fmt.Errorf("store checkpoint: %w", err)
 		}
@@ -811,12 +836,12 @@ tar -czf .ccs-home.tgz -C /agent-home .`, agentsandbox.WithTimeout(2*time.Minute
 
 	stamp := time.Now().UTC().Format("20060102T150405.000000000Z")
 	wsURI, err := m.cfg.Snapshots.Put(ctx,
-		fmt.Sprintf("sessions/%s/workspace/%s.tgz", sessionID, stamp), ws)
+		fmt.Sprintf("tenants/%s/sessions/%s/workspace/%s.tgz", tenantID, sessionID, stamp), ws)
 	if err != nil {
 		return fmt.Errorf("store workspace snapshot: %w", err)
 	}
 	homeURI, err := m.cfg.Snapshots.Put(ctx,
-		fmt.Sprintf("sessions/%s/checkpoints/%s/%s.tgz", sessionID, m.cfg.Harness, stamp), home)
+		fmt.Sprintf("tenants/%s/sessions/%s/checkpoints/%s/%s.tgz", tenantID, sessionID, m.cfg.Harness, stamp), home)
 	if err != nil {
 		return fmt.Errorf("store checkpoint snapshot: %w", err)
 	}

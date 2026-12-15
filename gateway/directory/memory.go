@@ -508,3 +508,30 @@ func (m *Memory) DeleteAgent(_ context.Context, tenantID, agentID string) error 
 	delete(m.agents, agentID)
 	return nil
 }
+
+func (m *Memory) DeleteWorkspaceBindings(_ context.Context, workspaceID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for k, b := range m.channelWS {
+		if b.WorkspaceID == workspaceID {
+			delete(m.channelWS, k)
+		}
+	}
+	for code, bc := range m.wsBindingCodes {
+		if bc.code.WorkspaceID == workspaceID {
+			delete(m.wsBindingCodes, code)
+		}
+	}
+	return nil
+}
+
+func (m *Memory) DeleteSessionMembers(_ context.Context, tenantID, sessionID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for k, mem := range m.sessionMembers {
+		if mem.TenantID == tenantID && mem.SessionID == sessionID {
+			delete(m.sessionMembers, k)
+		}
+	}
+	return nil
+}

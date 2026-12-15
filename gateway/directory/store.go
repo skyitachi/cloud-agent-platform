@@ -40,12 +40,14 @@ type Store interface {
 	GetChannelWorkspaceBinding(ctx context.Context, provider, channelID, threadID string) (contracts.ChannelWorkspaceBinding, error)
 	SetChannelWorkspaceBinding(ctx context.Context, binding contracts.ChannelWorkspaceBinding) error
 	DeleteChannelWorkspaceBinding(ctx context.Context, provider, channelID, threadID string) error
+	DeleteWorkspaceBindings(ctx context.Context, workspaceID string) error
 
 	// Shared-session RBAC.
 	GetSessionMemberRole(ctx context.Context, tenantID, sessionID, userID string) (string, error)
 	ListSessionMembers(ctx context.Context, tenantID, sessionID string) ([]contracts.SessionMember, error)
 	UpsertSessionMember(ctx context.Context, m contracts.SessionMember) error
 	RemoveSessionMember(ctx context.Context, tenantID, sessionID, userID string) error
+	DeleteSessionMembers(ctx context.Context, tenantID, sessionID string) error
 
 	// Personal API keys.
 	CreateUserAPIKey(ctx context.Context, key contracts.UserAPIKey, keyHash string) error

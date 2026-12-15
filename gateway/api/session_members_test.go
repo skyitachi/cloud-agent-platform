@@ -18,7 +18,7 @@ import (
 
 const bobKey = "bob-key"
 
-func newPermissionTestServer(t *testing.T) (*httptest.Server, store.Store, *directory.Memory, contracts.User) {
+func newPermissionTestServer(t *testing.T) (*httptest.Server, store.Store, *directory.Memory, contracts.User, *workspace.Local) {
 	t.Helper()
 	ctx := context.Background()
 	st := store.NewMemory()
@@ -61,7 +61,7 @@ func newPermissionTestServer(t *testing.T) (*httptest.Server, store.Store, *dire
 	h := auth.Middleware(authr)(a.TenantMiddleware(a.Handler()))
 	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)
-	return srv, st, dir, bob
+	return srv, st, dir, bob, wsStore
 }
 
 func doKeyJSON(t *testing.T, method, url, key string, body, out any) *http.Response {
@@ -70,7 +70,7 @@ func doKeyJSON(t *testing.T, method, url, key string, body, out any) *http.Respo
 }
 
 func TestSessionRBAC(t *testing.T) {
-	srv, _, _, bob := newPermissionTestServer(t)
+	srv, _, _, bob, _ := newPermissionTestServer(t)
 
 	// Owner creates a session; creator is auto-added as session owner.
 	var created contracts.CreateSessionResponse
@@ -177,7 +177,7 @@ func TestSessionRBAC(t *testing.T) {
 }
 
 func TestPersonalAPIKeys(t *testing.T) {
-	srv, _, _, bob := newPermissionTestServer(t)
+	srv, _, _, bob, _ := newPermissionTestServer(t)
 	ctx := context.Background()
 
 	// Owner issues a personal key for Bob.

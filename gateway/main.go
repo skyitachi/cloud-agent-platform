@@ -32,6 +32,7 @@ import (
 	feishu "gateway/channel/feishu"
 	"gateway/directory"
 	"gateway/llmproxy"
+	"gateway/maintenance"
 	sandboxmanager "gateway/sandbox"
 	"gateway/snapshot"
 	sessionstore "gateway/store"
@@ -73,6 +74,7 @@ func main() {
 	workspaceGCInterval := flag.Duration("workspace-gc-interval", 10*time.Minute, "workspace snapshot/blob GC interval; 0 disables")
 	workspaceKeepVersions := flag.Int("workspace-keep-versions", 20, "number of recent workspace manifest versions to keep")
 	workspaceGCMinAge := flag.Duration("workspace-gc-min-age", time.Hour, "minimum blob age before GC sweeps it")
+	workspaceRetention := flag.Duration("workspace-retention", 7*24*time.Hour, "soft-deleted workspace retention before automatic purge; 0 disables")
 	model := flag.String("model", strings.TrimSpace(os.Getenv("ANTHROPIC_DEFAULT_SONNET_MODEL")), "model sent to the runtime; empty uses the harness default")
 	flag.Parse()
 
@@ -185,6 +187,7 @@ func main() {
 
 	hostname, _ := os.Hostname()
 	holderID := hostname + "-" + sessionstore.NewID()[:8]
+	uploadStaging := workspace.NewStaging()
 	manager := sandboxmanager.New(client, sessionStore, sessionBroker, sandboxmanager.Config{
 		Pool:         cfg.pool,
 		Namespace:    cfg.namespace,
@@ -198,6 +201,7 @@ func main() {
 		Workspaces:   workspaceStore,
 		WorkspaceURL: *workspaceURL,
 		HolderID:     holderID,
+		Staging:      uploadStaging,
 		Model:        *model,
 	})
 
@@ -249,13 +253,14 @@ func main() {
 		sapi.Dispatcher = manager
 		sapi.Directory = directoryStore
 		sapi.Workspaces = workspaceStore
+		sapi.Snapshots = snapshotStore
 		sessionHandler = auth.Middleware(authenticator)(sapi.TenantMiddleware(sapi.Handler()))
 		// The legacy /v1/jobs routes above are more specific and still win.
 		mux.Handle("/v1/", sessionHandler)
 	}
 
 	// Internal workspace CAS sync endpoints (per-turn bearer token auth).
-	internalWS := &workspace.InternalHandler{Store: workspaceStore, State: sessionStore, Issuer: llmIssuer}
+	internalWS := &workspace.InternalHandler{Store: workspaceStore, State: sessionStore, Issuer: llmIssuer, Staging: uploadStaging}
 	mux.Handle("/internal/", internalWS.Handler())
 
 	// Web chat UI, same origin. The browser calls /api/* and this process
@@ -274,6 +279,10 @@ func main() {
 
 	go storeReaper(api.store)
 	if *workspaceGCInterval > 0 {
+		maint := maintenance.Deps{
+			Store: sessionStore, Workspaces: workspaceStore,
+			Snapshots: snapshotStore, Directory: directoryStore,
+		}
 		go func() {
 			ticker := time.NewTicker(*workspaceGCInterval)
 			defer ticker.Stop()
@@ -281,6 +290,17 @@ func main() {
 				gctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 				if err := runWorkspaceGC(gctx, sessionStore, workspaceStore, *workspaceKeepVersions, *workspaceGCMinAge); err != nil {
 					log.Printf("workspace gc: %v", err)
+				}
+				if *workspaceRetention > 0 {
+					if deleted, err := sessionStore.ListDeletedWorkspacesBefore(gctx, time.Now().UTC().Add(-*workspaceRetention)); err != nil {
+						log.Printf("workspace retention: %v", err)
+					} else {
+						for _, ws := range deleted {
+							if err := maint.PurgeWorkspace(gctx, ws.TenantID, ws.ID); err != nil {
+								log.Printf("workspace retention purge %s/%s: %v", ws.TenantID, ws.ID, err)
+							}
+						}
+					}
 				}
 				cancel()
 			}

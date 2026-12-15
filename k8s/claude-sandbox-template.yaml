@@ -67,14 +67,6 @@ spec:
             port: 18080
           - protocol: TCP
             port: 8080
-      # Local kind demo only: host-side LLM proxy (remove for production;
-      # use the in-cluster gateway Service rule above instead).
-      - to:
-          - ipBlock:
-              cidr: 172.19.0.1/32
-        ports:
-          - protocol: TCP
-            port: 18088
       - to:
           - ipBlock:
               cidr: 0.0.0.0/0
@@ -85,11 +77,18 @@ spec:
 
   podTemplate:
     spec:
+      # Resolve fully-qualified cluster service names before host search
+      # domains (which may contain a wildcard resolver).
+      dnsConfig:
+        options:
+          - name: ndots
+            value: "4"
       # The pod is the isolation boundary here, so the image's inner
       # bubblewrap sandbox is turned off: bwrap cannot mount /proc inside a
       # pod (the docker-only `systempaths=unconfined` knob has no k8s
       # equivalent). For untrusted workloads add runtimeClassName: gvisor or
       # kata-qemu below and keep CCS_INNER_SANDBOX=off.
+      automountServiceAccountToken: false
       securityContext:
         runAsUser: 1000
         runAsGroup: 1000
@@ -101,6 +100,10 @@ spec:
           image: claude-code-sandbox:server
           # local image imported into the kind node; never try to pull it
           imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           ports:
             - containerPort: 8888
           env:

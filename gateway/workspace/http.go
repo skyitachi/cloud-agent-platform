@@ -1,12 +1,15 @@
 package workspace
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 
+	"gateway/contracts"
 	"gateway/llmproxy"
 	"gateway/store"
 )
@@ -18,6 +21,49 @@ type InternalHandler struct {
 	Store  Store
 	State  store.Store
 	Issuer *llmproxy.Issuer
+
+	// Optional staging upload limits. Defaults apply when zero.
+	Staging               *Staging
+	MaxBlobBytes          int64
+	MaxTurnStagingBytes   int64
+	MaxTenantStagingBytes int64
+
+	mu sync.Mutex
+}
+
+func (h *InternalHandler) stagingTracker() *Staging {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.Staging == nil {
+		h.Staging = NewStaging()
+	}
+	return h.Staging
+}
+
+type quotaReader struct {
+	r        io.Reader
+	max, n   int64
+	exceeded bool
+}
+
+func (q *quotaReader) Read(p []byte) (int, error) {
+	if q.exceeded {
+		return 0, errors.New("upload quota exceeded")
+	}
+	remaining := q.max - q.n
+	if remaining < 0 {
+		remaining = 0
+	}
+	if int64(len(p)) > remaining+1 {
+		p = p[:remaining+1]
+	}
+	n, err := q.r.Read(p)
+	q.n += int64(n)
+	if q.n > q.max {
+		q.exceeded = true
+		return n, errors.New("upload quota exceeded")
+	}
+	return n, err
 }
 
 func (h *InternalHandler) Handler() http.Handler {
@@ -33,6 +79,8 @@ type syncAuth struct {
 	tenantID    string
 	workspaceID string
 	sessionID   string
+	turnID      string
+	workspace   contracts.Workspace
 }
 
 func (h *InternalHandler) authorize(w http.ResponseWriter, r *http.Request, workspaceID string) (syncAuth, bool) {
@@ -68,8 +116,38 @@ func (h *InternalHandler) authorize(w http.ResponseWriter, r *http.Request, work
 		http.Error(w, "session does not belong to workspace", http.StatusForbidden)
 		return a, false
 	}
-	a = syncAuth{tenantID: claims.TenantID, workspaceID: workspaceID, sessionID: claims.SessionID}
+	a = syncAuth{tenantID: claims.TenantID, workspaceID: workspaceID, sessionID: claims.SessionID, turnID: claims.TurnID, workspace: ws}
 	return a, true
+}
+
+// blobVisible reports whether sha is referenced by the workspace's current
+// committed manifest. Blobs are content-addressed inside a tenant, so without
+// this check one workspace could read another workspace's blob by guessing its
+// sha256.
+func (h *InternalHandler) blobVisible(ctx context.Context, a syncAuth, sha string) (bool, error) {
+	if a.workspace.CurrentSnapshotID == "" {
+		return false, nil
+	}
+	snap, err := h.State.GetWorkspaceSnapshot(ctx, a.tenantID, a.workspace.CurrentSnapshotID)
+	if errors.Is(err, store.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	m, err := h.Store.GetManifest(ctx, snap.ManifestURI)
+	if errors.Is(err, ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	for _, e := range m.Entries {
+		if e.Type == "file" && e.SHA256 == sha {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (h *InternalHandler) manifest(w http.ResponseWriter, r *http.Request) {
@@ -111,6 +189,15 @@ func (h *InternalHandler) headBlob(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid sha", http.StatusBadRequest)
 		return
 	}
+	visible, err := h.blobVisible(r.Context(), a, sha)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if !visible {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
 	found, err := h.Store.HasBlob(r.Context(), a.tenantID, sha)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -131,6 +218,15 @@ func (h *InternalHandler) getBlob(w http.ResponseWriter, r *http.Request) {
 	sha := r.PathValue("sha")
 	if !shaRe.MatchString(sha) {
 		http.Error(w, "invalid sha", http.StatusBadRequest)
+		return
+	}
+	visible, err := h.blobVisible(r.Context(), a, sha)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if !visible {
+		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
 	rc, size, err := h.Store.OpenBlob(r.Context(), a.tenantID, sha)
@@ -159,10 +255,52 @@ func (h *InternalHandler) putBlob(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid sha", http.StatusBadRequest)
 		return
 	}
-	if err := h.Store.PutBlob(r.Context(), a.tenantID, sha, io.LimitReader(r.Body, 512<<20)); err != nil {
+	// If the content already exists in the tenant pool, no new write/quota is
+	// consumed; the manifest commit is what makes it readable.
+	if exists, err := h.Store.HasBlob(r.Context(), a.tenantID, sha); err == nil && exists {
+		w.WriteHeader(http.StatusCreated)
+		return
+	}
+	maxBlob := h.MaxBlobBytes
+	if maxBlob <= 0 {
+		maxBlob = 100 << 20
+	}
+	maxTurn := h.MaxTurnStagingBytes
+	if maxTurn <= 0 {
+		maxTurn = 512 << 20
+	}
+	maxTenant := h.MaxTenantStagingBytes
+	if maxTenant <= 0 {
+		maxTenant = 2 << 30
+	}
+	staging := h.stagingTracker()
+	turnUsed, wsUsed, tenantUsed := staging.Usage(a.turnID, a.tenantID, a.workspaceID)
+	limit := maxBlob
+	if left := maxTurn - turnUsed; left < limit {
+		limit = left
+	}
+	if left := maxTenant - tenantUsed; left < limit {
+		limit = left
+	}
+	if q := a.workspace.QuotaBytes; q > 0 {
+		if left := q - a.workspace.UsedBytes - wsUsed; left < limit {
+			limit = left
+		}
+	}
+	if limit <= 0 {
+		http.Error(w, "workspace upload staging quota exceeded", http.StatusRequestEntityTooLarge)
+		return
+	}
+	qr := &quotaReader{r: r.Body, max: limit}
+	if err := h.Store.PutBlob(r.Context(), a.tenantID, sha, qr); err != nil {
+		if qr.exceeded {
+			http.Error(w, "blob exceeds upload quota", http.StatusRequestEntityTooLarge)
+			return
+		}
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	staging.Record(a.turnID, a.tenantID, a.workspaceID, sha, qr.n)
 	w.WriteHeader(http.StatusCreated)
 }
 

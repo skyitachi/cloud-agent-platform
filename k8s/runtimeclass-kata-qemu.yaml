@@ -1,0 +1,16 @@
+# Example RuntimeClass for Kata Containers with QEMU.
+#
+# Prerequisites on the sandbox node(s) (not provided by a stock kind cluster):
+#   1. /dev/kvm available (bare metal or nested virtualization enabled)
+#   2. Kata Containers + containerd-shim-kata-v2 installed
+#   3. containerd config includes a runtime named "kata-qemu" pointing at
+#      /usr/bin/containerd-shim-kata-v2 (Kata config default hypervisor=qemu)
+#   4. node taints/labels for a dedicated sandbox node pool (recommended)
+#
+# Then deploy the sandbox image with:
+#   RUNTIME_CLASS=kata-qemu ./k8s/deploy.sh
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata:
+  name: kata-qemu
+handler: kata-qemu

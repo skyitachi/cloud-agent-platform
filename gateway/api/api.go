@@ -15,6 +15,7 @@ import (
 	"gateway/broker"
 	"gateway/contracts"
 	"gateway/directory"
+	"gateway/snapshot"
 	"gateway/store"
 	wsstore "gateway/workspace"
 )
@@ -31,6 +32,7 @@ type API struct {
 	Broker     broker.Broker
 	Directory  directory.Store
 	Workspaces wsstore.Store
+	Snapshots  snapshot.Store
 	Dispatcher Dispatcher
 	Now        func() time.Time
 }
@@ -76,6 +78,7 @@ func (a *API) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/workspaces/{id}", a.getWorkspace)
 	mux.HandleFunc("PATCH /v1/workspaces/{id}", a.updateWorkspace)
 	mux.HandleFunc("DELETE /v1/workspaces/{id}", a.deleteWorkspace)
+	mux.HandleFunc("POST /v1/workspaces/{id}/purge", a.purgeWorkspace)
 	mux.HandleFunc("GET /v1/workspaces/{id}/files", a.listWorkspaceFiles)
 	mux.HandleFunc("POST /v1/workspaces/{id}/files/{path...}", a.uploadWorkspaceFile)
 	mux.HandleFunc("GET /v1/workspaces/{id}/files/{path...}", a.downloadWorkspaceFile)
@@ -89,6 +92,8 @@ func (a *API) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/sessions/{id}/events", a.events)
 	mux.HandleFunc("POST /v1/sessions/{id}/interrupt", a.interrupt)
 	mux.HandleFunc("POST /v1/sessions/{id}/fork", a.forkSession)
+	mux.HandleFunc("POST /v1/sessions/{id}/archive", a.archiveSession)
+	mux.HandleFunc("DELETE /v1/sessions/{id}", a.deleteSession)
 	mux.HandleFunc("GET /v1/sessions/{id}/members", a.listSessionMembers)
 	mux.HandleFunc("POST /v1/sessions/{id}/members", a.addSessionMember)
 	mux.HandleFunc("DELETE /v1/sessions/{id}/members/{userId}", a.removeSessionMember)
@@ -185,6 +190,10 @@ func (a *API) getSession(w http.ResponseWriter, r *http.Request) {
 func (a *API) submitTurn(w http.ResponseWriter, r *http.Request) {
 	p, sess, _, ok := a.sessionAccess(w, r, r.PathValue("id"), accessWrite)
 	if !ok {
+		return
+	}
+	if sess.Status == contracts.SessionArchived {
+		writeErr(w, http.StatusConflict, "session is archived")
 		return
 	}
 	id := sess.ID

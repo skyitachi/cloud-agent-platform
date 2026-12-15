@@ -13,6 +13,7 @@ import (
 type Store interface {
 	Put(ctx context.Context, key string, data []byte) (uri string, err error)
 	Get(ctx context.Context, uri string) ([]byte, error)
+	Delete(ctx context.Context, uri string) error
 }
 
 // Local stores snapshots under a directory on the control-plane host.
@@ -69,4 +70,22 @@ func (l *Local) Get(_ context.Context, uri string) ([]byte, error) {
 		return nil, fmt.Errorf("snapshot: uri escapes root")
 	}
 	return os.ReadFile(full)
+}
+
+func (l *Local) Delete(_ context.Context, uri string) error {
+	const prefix = "file://"
+	if !strings.HasPrefix(uri, prefix) {
+		return fmt.Errorf("snapshot: unsupported uri %q", uri)
+	}
+	full, err := filepath.Abs(strings.TrimPrefix(uri, prefix))
+	if err != nil {
+		return err
+	}
+	if full != l.dir && !strings.HasPrefix(full, l.dir+string(os.PathSeparator)) {
+		return fmt.Errorf("snapshot: uri escapes root")
+	}
+	if err := os.Remove(full); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
 }

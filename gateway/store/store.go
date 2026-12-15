@@ -160,6 +160,15 @@ type Store interface {
 	// previous gateway process (P0 single-replica deployments).
 	RecoverStaleState(ctx context.Context) (int, error)
 
+	// Session/workspace lifecycle and erasure.
+	ArchiveSession(ctx context.Context, tenantID, sessionID string) error
+	DeleteSession(ctx context.Context, tenantID, sessionID string) ([]string, error)
+	ListSessionsByWorkspace(ctx context.Context, tenantID, workspaceID string) ([]contracts.Session, error)
+	ListDeletedWorkspacesBefore(ctx context.Context, before time.Time) ([]contracts.Workspace, error)
+	// PurgeWorkspace hard-deletes a workspace row and its snapshots after all
+	// sessions bound to it have been removed; it returns manifest URIs to delete.
+	PurgeWorkspace(ctx context.Context, tenantID, workspaceID string) ([]string, error)
+
 	// Agents.
 	GetAgent(ctx context.Context, tenantID, agentID string) (contracts.Agent, error)
 

@@ -12,6 +12,7 @@
 #   ./deploy.sh                  # auto tag: server-<UTC timestamp>
 #   TAG=v2 ./deploy.sh           # explicit tag
 #   NO_CACHE=1 ./deploy.sh       # ignore docker layer cache (dependency changes)
+#   RUNTIME_CLASS=kata-qemu ./deploy.sh   # run sandboxes in Kata microVMs
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -23,6 +24,7 @@ TAG="${TAG:-server-$(date -u +%Y%m%d%H%M%S)}"
 IMAGE="${REPO}:${TAG}"
 POOL="${POOL:-claude-sandbox-pool}"
 TEMPLATE="${TEMPLATE:-claude-sandbox-template}"
+RUNTIME_CLASS="${RUNTIME_CLASS:-}"
 
 build_args=(-t "$IMAGE" --build-arg "BUILD_TAG=$TAG")
 [ "${NO_CACHE:-0}" = "1" ] && build_args+=(--no-cache)
@@ -50,6 +52,22 @@ rendered=$(mktemp /tmp/ccs-template-XXXXXX.yaml)
 trap 'rm -f "$rendered"' EXIT
 sed "s|image: ${REPO}:[^[:space:]]*|image: ${IMAGE}|" \
   "$HERE/claude-sandbox-template.yaml" > "$rendered"
+if [ -n "$RUNTIME_CLASS" ]; then
+  echo "==> runtimeClass: $RUNTIME_CLASS"
+  python3 - "$rendered" "$RUNTIME_CLASS" <<'PY'
+import re, sys
+path, runtime_class = sys.argv[1], sys.argv[2]
+if not re.match(r"^[a-z0-9][a-z0-9.-]*$", runtime_class):
+    sys.exit("invalid RUNTIME_CLASS: " + runtime_class)
+s = open(path).read()
+marker = "  podTemplate:\n    spec:\n"
+if marker not in s:
+    sys.exit("podTemplate.spec marker not found")
+if "runtimeClassName:" not in s:
+    s = s.replace(marker, marker + f"      runtimeClassName: {runtime_class}\n", 1)
+open(path, "w").write(s)
+PY
+fi
 
 kubectl apply -f "$rendered" >/dev/null
 kubectl apply -f "$HERE/claude-sandbox-warmpool.yaml" >/dev/null
@@ -60,6 +78,14 @@ kubectl -n "$NS" get "sandboxtemplate/$TEMPLATE" \
 # old image until they are recreated.
 echo "==> recycling warm pool sandboxes"
 kubectl -n "$NS" delete sandbox -l agents.x-k8s.io/warm-pool-sandbox --wait=false >/dev/null 2>&1 || true
+# Wait for old warm-pool sandboxes to be fully removed so a claim cannot be
+# resolved to a terminating pod while the controller recreates the pool.
+for _ in $(seq 1 60); do
+  remaining=$(kubectl -n "$NS" get sandbox -l agents.x-k8s.io/warm-pool-sandbox \
+    --no-headers 2>/dev/null | wc -l | tr -d ' ' || true)
+  [ "${remaining:-0}" = "0" ] && break
+  sleep 2
+done
 
 echo "==> waiting for a sandbox running $TAG"
 for _ in $(seq 1 90); do

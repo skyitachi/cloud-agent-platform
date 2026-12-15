@@ -26,6 +26,8 @@ const state = {
   membersOpen: false,
   source: null,
   busy: false,
+  composing: false,
+  pinnedToBottom: true,
   currentTurnId: null,
   assistantText: "",
   assistantReasoning: "",
@@ -117,13 +119,30 @@ function roleLabel(role) {
   }[role] || role || "";
 }
 
+function isReadOnlyUser() {
+  return state.me?.role === "viewer" || state.sessionRole === "viewer";
+}
+
+function updateSendButton() {
+  const readOnly = isReadOnlyUser();
+  if (state.busy) {
+    sendEl.classList.add("stop");
+    sendEl.disabled = false;
+    sendEl.title = "停止生成";
+    sendEl.setAttribute("aria-label", "停止生成");
+    return;
+  }
+  sendEl.classList.remove("stop");
+  sendEl.title = "发送";
+  sendEl.setAttribute("aria-label", "发送");
+  sendEl.disabled = readOnly || inputEl.value.trim().length === 0;
+}
+
 function updateComposerState() {
-  const tenantViewer = state.me?.role === "viewer";
-  const sessionViewer = state.sessionRole === "viewer";
-  const readOnly = tenantViewer || sessionViewer;
+  const readOnly = isReadOnlyUser();
   inputEl.disabled = readOnly;
-  sendEl.disabled = readOnly;
   inputEl.placeholder = readOnly ? "只读成员无法发言" : "给 Agent 发消息…";
+  updateSendButton();
 }
 
 function formatTime(iso) {
@@ -345,12 +364,20 @@ function hideEmpty() {
 
 function clearMessages() {
   for (const node of messagesEl.querySelectorAll(".msg, .system")) node.remove();
+  state.pinnedToBottom = true;
   showEmpty();
 }
 
-function scrollToBottom() {
-  messagesEl.scrollTop = messagesEl.scrollHeight;
+function scrollToBottom(force = false) {
+  if (force || state.pinnedToBottom) {
+    messagesEl.scrollTop = messagesEl.scrollHeight;
+  }
 }
+
+messagesEl.addEventListener("scroll", () => {
+  const gap = messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight;
+  state.pinnedToBottom = gap < 120;
+});
 
 function addSystem(text, kind = "") {
   hideEmpty();
@@ -379,7 +406,7 @@ function addMessage(role, text, markdown = false) {
   bubble.appendChild(content);
   row.append(avatar, bubble);
   messagesEl.appendChild(row);
-  scrollToBottom();
+  scrollToBottom(role === "user");
   return bubble;
 }
 
@@ -475,9 +502,31 @@ function finishTurn(errorText) {
   }
   closeSource();
   state.busy = false;
-  sendEl.disabled = false;
-  inputEl.focus();
+  state.currentTurnId = null;
+  updateComposerState();
+  if (!inputEl.disabled) inputEl.focus();
   setTimeout(() => loadSessions().catch(() => {}), 250);
+}
+
+function resetStreamingState() {
+  closeSource();
+  state.busy = false;
+  state.currentTurnId = null;
+  resetTurn();
+  updateComposerState();
+}
+
+async function interruptTurn() {
+  if (!state.sessionId || !state.currentTurnId) return;
+  try {
+    await api(
+      "/api/v1/sessions/" + encodeURIComponent(state.sessionId) + "/interrupt",
+      { method: "POST", body: "{}" },
+    );
+    setStatus("正在停止…", "busy");
+  } catch (err) {
+    toast("停止失败：" + err.message);
+  }
 }
 
 function handleEvent(kind, ev) {
@@ -562,9 +611,14 @@ function makeTitle(text) {
 }
 
 async function send() {
-  const text = inputEl.value.trim();
-  if (!text || state.busy) return;
-  if (state.me?.role === "viewer" || state.sessionRole === "viewer") {
+  const rawDraft = inputEl.value;
+  const text = rawDraft.trim();
+  if (!text) return;
+  if (state.busy) {
+    toast("Agent 正在回复中，请稍候");
+    return;
+  }
+  if (isReadOnlyUser()) {
     toast("当前会话为只读权限");
     return;
   }
@@ -578,11 +632,13 @@ async function send() {
   }
 
   state.busy = true;
-  sendEl.disabled = true;
+  state.currentTurnId = null;
   inputEl.value = "";
   autosize();
+  updateComposerState();
   resetTurn();
   addMessage("user", text);
+  state.pinnedToBottom = true;
   setStatus("提交中…", "busy");
 
   try {
@@ -617,6 +673,12 @@ async function send() {
     state.currentTurnId = data.turn_id;
     subscribe();
   } catch (err) {
+    // Restore the draft so a transient network/API error never loses text.
+    if (!inputEl.value.trim()) {
+      inputEl.value = rawDraft;
+      autosize();
+    }
+    updateComposerState();
     finishTurn("发送失败：" + err.message);
   }
 }
@@ -648,7 +710,7 @@ async function forkSession() {
 }
 
 async function selectSession(id, opts = {}) {
-  closeSource();
+  resetStreamingState();
   state.sessionId = id;
   localStorage.setItem("ccs_session_id", id);
   markActiveSession();
@@ -693,7 +755,7 @@ async function selectSession(id, opts = {}) {
 }
 
 function newChat(opts = {}) {
-  closeSource();
+  resetStreamingState();
   state.sessionId = null;
   state.currentTurnId = null;
   state.sessionRole = state.me?.role === "viewer" ? "viewer" : "editor";
@@ -1680,14 +1742,40 @@ function autosize() {
 function bind() {
   $("composer").addEventListener("submit", (e) => {
     e.preventDefault();
-    send();
-  });
-  inputEl.addEventListener("input", autosize);
-  inputEl.addEventListener("keydown", (e) => {
-    if (e.key === "Enter" && !e.shiftKey) {
-      e.preventDefault();
+    if (state.busy) {
+      interruptTurn();
+    } else {
       send();
     }
+  });
+  inputEl.addEventListener("input", () => {
+    autosize();
+    updateSendButton();
+  });
+  // IME (Chinese/Japanese/Korean input methods) must be able to use Enter to
+  // confirm candidate words without triggering send. Safari reports keyCode
+  // 229 for the confirming keydown even after compositionend, so check both.
+  inputEl.addEventListener("compositionstart", () => {
+    state.composing = true;
+  });
+  inputEl.addEventListener("compositionend", () => {
+    state.composing = false;
+    autosize();
+    updateSendButton();
+  });
+  inputEl.addEventListener("keydown", (e) => {
+    if (e.key !== "Enter" || e.shiftKey) return;
+    if (e.isComposing || e.keyCode === 229 || state.composing) return;
+    // On touch keyboards Enter should insert a newline; users tap send.
+    const coarse = globalThis.matchMedia && matchMedia("(pointer: coarse)").matches;
+    if (coarse && !e.metaKey && !e.ctrlKey) return;
+    e.preventDefault();
+    if (e.repeat) return;
+    if (state.busy) {
+      toast("Agent 正在回复中，请稍候");
+      return;
+    }
+    send();
   });
   $("new-chat").addEventListener("click", () => newChat());
   tenantSelect.addEventListener("change", () => switchTenant(tenantSelect.value));
@@ -1764,6 +1852,10 @@ function bind() {
 
 async function init() {
   bind();
+  if (globalThis.matchMedia && matchMedia("(pointer: coarse)").matches) {
+    $("composer-hint").textContent = "Enter 换行 · 点击按钮发送";
+  }
+  updateSendButton();
   autosize();
   try {
     await loadTenants();

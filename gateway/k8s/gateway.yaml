@@ -82,6 +82,13 @@ spec:
         app: ccs-gateway
     spec:
       serviceAccountName: ccs-gateway
+      # Avoid appending host search domains (e.g. "HOST") to fully-qualified
+      # *.svc.cluster.local names; those domains may resolve wildcard and
+      # intercept sandbox service DNS lookups.
+      dnsConfig:
+        options:
+          - name: ndots
+            value: "4"
       securityContext:
         runAsUser: 65534
         runAsGroup: 65534

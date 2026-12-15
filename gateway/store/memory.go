@@ -1186,3 +1186,106 @@ func (m *Memory) ListAudit(_ context.Context, tenantID string, limit int) ([]con
 	}
 	return out, nil
 }
+
+func (m *Memory) ArchiveSession(_ context.Context, tenantID, sessionID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k := key(tenantID, sessionID)
+	s, ok := m.sessions[k]
+	if !ok {
+		return ErrNotFound
+	}
+	s.Status = contracts.SessionArchived
+	s.UpdatedAt = time.Now().UTC()
+	m.sessions[k] = s
+	return nil
+}
+
+func (m *Memory) DeleteSession(_ context.Context, tenantID, sessionID string) ([]string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k := key(tenantID, sessionID)
+	if _, ok := m.sessions[k]; !ok {
+		return nil, ErrNotFound
+	}
+	var uris []string
+	for _, s := range m.snapshots[k] {
+		if s.TenantID == tenantID && s.S3URI != "" {
+			uris = append(uris, s.S3URI)
+		}
+	}
+	if _, ok := m.versions[k]; ok {
+		if cp := m.versions[k].CheckpointSnapshotID; cp != "" {
+			for _, s := range m.snapshots[k] {
+				if s.ID == cp && s.S3URI != "" {
+					uris = append(uris, s.S3URI)
+				}
+			}
+		}
+	}
+	delete(m.sessions, k)
+	delete(m.turns, key(tenantID, "")) // no-op guard; real turn keys removed below
+	for tk, t := range m.turns {
+		if t.TenantID == tenantID && t.SessionID == sessionID {
+			delete(m.turns, tk)
+		}
+	}
+	delete(m.messages, k)
+	delete(m.events, k)
+	delete(m.snapshots, k)
+	delete(m.versions, k)
+	for id, l := range m.leases {
+		if l.TenantID == tenantID && l.SessionID == sessionID {
+			delete(m.leases, id)
+		}
+	}
+	return uris, nil
+}
+
+func (m *Memory) ListSessionsByWorkspace(_ context.Context, tenantID, workspaceID string) ([]contracts.Session, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var out []contracts.Session
+	for _, s := range m.sessions {
+		if s.TenantID == tenantID && s.WorkspaceID == workspaceID {
+			out = append(out, s)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
+	return out, nil
+}
+
+func (m *Memory) ListDeletedWorkspacesBefore(_ context.Context, before time.Time) ([]contracts.Workspace, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var out []contracts.Workspace
+	for _, w := range m.workspaces {
+		if w.Status == "deleted" && w.UpdatedAt.Before(before) {
+			out = append(out, w)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].UpdatedAt.Before(out[j].UpdatedAt) })
+	return out, nil
+}
+
+func (m *Memory) PurgeWorkspace(_ context.Context, tenantID, workspaceID string) ([]string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k := key(tenantID, workspaceID)
+	if _, ok := m.workspaces[k]; !ok {
+		return nil, ErrNotFound
+	}
+	for _, s := range m.sessions {
+		if s.TenantID == tenantID && s.WorkspaceID == workspaceID {
+			return nil, ErrConflict
+		}
+	}
+	var uris []string
+	for _, snap := range m.workspaceSnaps[k] {
+		uris = append(uris, snap.ManifestURI)
+	}
+	delete(m.workspaces, k)
+	delete(m.workspaceSnaps, k)
+	delete(m.workspaceLeases, workspaceID)
+	return uris, nil
+}

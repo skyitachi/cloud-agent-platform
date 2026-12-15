@@ -145,3 +145,184 @@ func TestInternalHandlerSync(t *testing.T) {
 	}
 	resp.Body.Close()
 }
+
+func TestCrossWorkspaceBlobIsolation(t *testing.T) {
+	ctx := context.Background()
+	st := store.NewMemory()
+	wsStore, err := NewLocal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	for _, wsID := range []string{"ws_a", "ws_b"} {
+		if err := st.CreateWorkspace(ctx, contracts.Workspace{
+			ID: wsID, TenantID: "tenant_1", OwnerID: "user_1", Name: wsID, Slug: wsID,
+			Status: "active", QuotaBytes: 10 << 20, CreatedAt: now, UpdatedAt: now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i, wsID := range []string{"ws_a", "ws_b"} {
+		sess := contracts.Session{
+			ID: "sess_" + wsID, TenantID: "tenant_1", AgentID: "agent_1", OwnerID: "user_1",
+			WorkspaceID: wsID, Status: contracts.SessionActive, CreatedAt: now, UpdatedAt: now,
+		}
+		if err := st.CreateSession(ctx, sess); err != nil {
+			t.Fatal(err)
+		}
+		_ = i
+	}
+	issuer := llmproxy.NewIssuer([]byte("secret"))
+	tokA, _ := issuer.Issue(llmproxy.Claims{TenantID: "tenant_1", SessionID: "sess_ws_a", TurnID: "t1"}, time.Minute)
+	tokB, _ := issuer.Issue(llmproxy.Claims{TenantID: "tenant_1", SessionID: "sess_ws_b", TurnID: "t2"}, time.Minute)
+
+	blobData := []byte("workspace-a secret")
+	sum := sha256.Sum256(blobData)
+	shaA := hex.EncodeToString(sum[:])
+	if err := wsStore.PutBlob(ctx, "tenant_1", shaA, bytes.NewReader(blobData)); err != nil {
+		t.Fatal(err)
+	}
+	mA := Manifest{Version: 1, WorkspaceID: "ws_a", Entries: []Entry{{
+		Path: "secret.txt", Type: "file", Size: int64(len(blobData)), Mode: 0o644, SHA256: shaA,
+	}}}
+	uriA, err := wsStore.PutManifest(ctx, "tenant_1", "ws_a", 1, mA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CommitWorkspaceVersion(ctx, contracts.WorkspaceVersionCommit{
+		TenantID: "tenant_1", WorkspaceID: "ws_a", ExpectedVersion: 0,
+		ManifestURI: uriA, SizeBytes: int64(len(blobData)), FileCount: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	h := &InternalHandler{Store: wsStore, State: st, Issuer: issuer}
+	srv := httptest.NewServer(h.Handler())
+	defer srv.Close()
+
+	req := func(method, path, token string) *http.Response {
+		r, _ := http.NewRequest(method, srv.URL+path, nil)
+		r.Header.Set("Authorization", "Bearer "+token)
+		resp, err := http.DefaultClient.Do(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+	// Workspace A can read its referenced blob.
+	resp := req(http.MethodGet, "/internal/workspaces/ws_a/blobs/"+shaA, tokA)
+	got, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !bytes.Equal(got, blobData) {
+		t.Fatalf("ws_a GET own blob = %d %q", resp.StatusCode, got)
+	}
+	// Workspace B (same tenant) must not read A's unreferenced blob.
+	for _, method := range []string{http.MethodHead, http.MethodGet} {
+		resp = req(method, "/internal/workspaces/ws_b/blobs/"+shaA, tokB)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("ws_b %s unreferenced blob = %d, want 404", method, resp.StatusCode)
+		}
+	}
+	// B can upload a new blob, but it is not readable until referenced by B's manifest.
+	newData := []byte("workspace-b content")
+	newSum := sha256.Sum256(newData)
+	shaB := hex.EncodeToString(newSum[:])
+	pReq, _ := http.NewRequest(http.MethodPut, srv.URL+"/internal/workspaces/ws_b/blobs/"+shaB, bytes.NewReader(newData))
+	pReq.Header.Set("Authorization", "Bearer "+tokB)
+	putResp, err := http.DefaultClient.Do(pReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	putResp.Body.Close()
+	if putResp.StatusCode != http.StatusCreated {
+		t.Fatalf("ws_b PUT = %d", putResp.StatusCode)
+	}
+	resp = req(http.MethodGet, "/internal/workspaces/ws_b/blobs/"+shaB, tokB)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("ws_b unreferenced uploaded blob GET = %d, want 404", resp.StatusCode)
+	}
+	mB := Manifest{Version: 1, WorkspaceID: "ws_b", Entries: []Entry{{
+		Path: "b.txt", Type: "file", Size: int64(len(newData)), Mode: 0o644, SHA256: shaB,
+	}}}
+	uriB, _ := wsStore.PutManifest(ctx, "tenant_1", "ws_b", 1, mB)
+	if err := st.CommitWorkspaceVersion(ctx, contracts.WorkspaceVersionCommit{
+		TenantID: "tenant_1", WorkspaceID: "ws_b", ExpectedVersion: 0,
+		ManifestURI: uriB, SizeBytes: int64(len(newData)), FileCount: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	resp = req(http.MethodGet, "/internal/workspaces/ws_b/blobs/"+shaB, tokB)
+	got, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !bytes.Equal(got, newData) {
+		t.Fatalf("ws_b GET referenced blob = %d %q", resp.StatusCode, got)
+	}
+	// Even after B references a blob, A cannot read B's blob by sha.
+	resp = req(http.MethodGet, "/internal/workspaces/ws_a/blobs/"+shaB, tokA)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("ws_a GET ws_b blob = %d, want 404", resp.StatusCode)
+	}
+}
+
+func TestStagingQuota(t *testing.T) {
+	ctx := context.Background()
+	st := store.NewMemory()
+	wsStore, err := NewLocal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	ws := contracts.Workspace{
+		ID: "ws_q", TenantID: "tenant_1", OwnerID: "user_1", Name: "q", Slug: "q",
+		Status: "active", QuotaBytes: 1 << 20, CreatedAt: now, UpdatedAt: now,
+	}
+	if err := st.CreateWorkspace(ctx, ws); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateSession(ctx, contracts.Session{
+		ID: "sess_q", TenantID: "tenant_1", AgentID: "agent_1", OwnerID: "user_1",
+		WorkspaceID: "ws_q", Status: contracts.SessionActive, CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	issuer := llmproxy.NewIssuer([]byte("secret"))
+	token, _ := issuer.Issue(llmproxy.Claims{TenantID: "tenant_1", SessionID: "sess_q", TurnID: "turn_q"}, time.Minute)
+	staging := NewStaging()
+	h := &InternalHandler{
+		Store: wsStore, State: st, Issuer: issuer,
+		Staging: staging, MaxBlobBytes: 16, MaxTurnStagingBytes: 20, MaxTenantStagingBytes: 100,
+	}
+	srv := httptest.NewServer(h.Handler())
+	defer srv.Close()
+
+	put := func(data []byte) int {
+		sum := sha256.Sum256(data)
+		sha := hex.EncodeToString(sum[:])
+		r, _ := http.NewRequest(http.MethodPut, srv.URL+"/internal/workspaces/ws_q/blobs/"+sha, bytes.NewReader(data))
+		r.Header.Set("Authorization", "Bearer "+token)
+		resp, err := http.DefaultClient.Do(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	if code := put(bytes.Repeat([]byte("a"), 10)); code != http.StatusCreated {
+		t.Fatalf("first upload = %d, want 201", code)
+	}
+	// Second 15-byte blob would exceed remaining turn budget (10 of 20 used).
+	if code := put(bytes.Repeat([]byte("b"), 15)); code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("over-budget upload = %d, want 413", code)
+	}
+	// A blob over the single-blob limit is also rejected.
+	if code := put(bytes.Repeat([]byte("c"), 17)); code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized upload = %d, want 413", code)
+	}
+	// Re-uploading an existing blob (dedup) does not consume more quota.
+	if code := put(bytes.Repeat([]byte("a"), 10)); code != http.StatusCreated {
+		t.Fatalf("dedup upload = %d, want 201", code)
+	}
+}

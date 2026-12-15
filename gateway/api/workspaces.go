@@ -178,6 +178,10 @@ func (a *API) deleteWorkspace(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusForbidden, "only the owner, admin or workspace owner can delete")
 		return
 	}
+	if r.URL.Query().Get("purge") == "true" {
+		a.purgeWorkspaceRecord(w, r, p, ws)
+		return
+	}
 	if err := a.Store.DeleteWorkspace(r.Context(), ws.TenantID, ws.ID); err != nil {
 		if errors.Is(err, store.ErrConflict) {
 			writeErr(w, http.StatusConflict, "workspace has an active turn")
@@ -186,7 +190,16 @@ func (a *API) deleteWorkspace(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "delete workspace: "+err.Error())
 		return
 	}
-	a.audit(r, p, "workspace.delete", ws.ID, nil)
+	// Archive sessions bound to the soft-deleted workspace; history stays
+	// readable until the retention window expires and purges the workspace.
+	if sessions, err := a.Store.ListSessionsByWorkspace(r.Context(), ws.TenantID, ws.ID); err == nil {
+		for _, s := range sessions {
+			if s.Status != contracts.SessionArchived {
+				_ = a.Store.UpdateSessionStatus(r.Context(), ws.TenantID, s.ID, contracts.SessionArchived)
+			}
+		}
+	}
+	a.audit(r, p, "workspace.delete", ws.ID, map[string]any{"retention": true})
 	writeJSON(w, http.StatusOK, map[string]any{"status": "deleted", "workspace_id": ws.ID})
 }
 
@@ -237,6 +250,28 @@ func cleanUploadPath(raw string) (string, error) {
 	return clean, nil
 }
 
+// workspaceEntryVisible hides transcript projection entries for sessions the
+// caller cannot read, even though they live inside a shared workspace tree.
+func (a *API) workspaceEntryVisible(r *http.Request, p auth.Principal, entryPath string) bool {
+	const prefix = ".workspace/sessions/"
+	if !strings.HasPrefix(entryPath, prefix) {
+		return true
+	}
+	rest := strings.TrimPrefix(entryPath, prefix)
+	if rest == "" {
+		return true
+	}
+	sessionID := strings.SplitN(rest, "/", 2)[0]
+	if sessionID == "" {
+		return true
+	}
+	sess, err := a.Store.GetSession(r.Context(), p.TenantID, sessionID)
+	if err != nil {
+		return false
+	}
+	return a.sessionRoleForPrincipal(r, p, sess) != ""
+}
+
 var textExts = map[string]bool{
 	".md": true, ".txt": true, ".json": true, ".jsonl": true, ".yaml": true,
 	".yml": true, ".toml": true, ".csv": true, ".log": true, ".go": true,
@@ -245,7 +280,7 @@ var textExts = map[string]bool{
 }
 
 func (a *API) listWorkspaceFiles(w http.ResponseWriter, r *http.Request) {
-	_, ws, ok := a.workspaceAccess(w, r, false)
+	p, ws, ok := a.workspaceAccess(w, r, false)
 	if !ok {
 		return
 	}
@@ -260,9 +295,13 @@ func (a *API) listWorkspaceFiles(w http.ResponseWriter, r *http.Request) {
 	prefix := strings.Trim(strings.TrimSpace(r.URL.Query().Get("path")), "/")
 	entries := make([]workspace.Entry, 0, len(m.Entries))
 	for _, e := range m.Entries {
-		if prefix == "" || e.Path == prefix || strings.HasPrefix(e.Path, prefix+"/") {
-			entries = append(entries, e)
+		if prefix != "" && e.Path != prefix && !strings.HasPrefix(e.Path, prefix+"/") {
+			continue
 		}
+		if !a.workspaceEntryVisible(r, p, e.Path) {
+			continue
+		}
+		entries = append(entries, e)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"workspace_id": ws.ID, "version": ws.CurrentVersion, "entries": entries,
@@ -270,7 +309,7 @@ func (a *API) listWorkspaceFiles(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) downloadWorkspaceFile(w http.ResponseWriter, r *http.Request) {
-	_, ws, ok := a.workspaceAccess(w, r, false)
+	p, ws, ok := a.workspaceAccess(w, r, false)
 	if !ok {
 		return
 	}
@@ -294,7 +333,7 @@ func (a *API) downloadWorkspaceFile(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 	}
-	if entry == nil {
+	if entry == nil || !a.workspaceEntryVisible(r, p, entry.Path) {
 		writeErr(w, http.StatusNotFound, "file not found")
 		return
 	}
@@ -467,14 +506,23 @@ func (a *API) forkWorkspaceRecord(ctx context.Context, p auth.Principal, src con
 		if err != nil {
 			return contracts.Workspace{}, http.StatusInternalServerError, fmt.Errorf("load source manifest: %w", err)
 		}
+		// Do not copy the .workspace projection tree (including per-session
+		// transcripts) into a forked workspace; it will be regenerated for
+		// sessions running in the new workspace.
+		filteredEntries := make([]workspace.Entry, 0, len(manifest.Entries))
 		var sizeBytes int64
 		fileCount := 0
 		for _, e := range manifest.Entries {
+			if e.Path == ".workspace" || strings.HasPrefix(e.Path, ".workspace/") {
+				continue
+			}
+			filteredEntries = append(filteredEntries, e)
 			if e.Type == "file" {
 				sizeBytes += e.Size
 				fileCount++
 			}
 		}
+		manifest.Entries = filteredEntries
 		manifest.Version = 1
 		manifest.WorkspaceID = id
 		manifest.UpdatedAt = now
@@ -538,7 +586,7 @@ func (a *API) forkWorkspace(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) archiveWorkspace(w http.ResponseWriter, r *http.Request) {
-	_, ws, ok := a.workspaceAccess(w, r, false)
+	p, ws, ok := a.workspaceAccess(w, r, false)
 	if !ok {
 		return
 	}
@@ -557,7 +605,12 @@ func (a *API) archiveWorkspace(w http.ResponseWriter, r *http.Request) {
 	defer zw.Close()
 	tw := tar.NewWriter(zw)
 	defer tw.Close()
-	entries := append([]workspace.Entry(nil), m.Entries...)
+	entries := make([]workspace.Entry, 0, len(m.Entries))
+	for _, e := range m.Entries {
+		if a.workspaceEntryVisible(r, p, e.Path) {
+			entries = append(entries, e)
+		}
+	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Path < entries[j].Path })
 	for _, e := range entries {
 		hdr := &tar.Header{Name: e.Path, Mode: int64(e.Mode), ModTime: time.Now()}

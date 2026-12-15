@@ -207,6 +207,31 @@ func (l *Local) DeleteManifest(_ context.Context, uri string) error {
 	return nil
 }
 
+func (l *Local) collectReferenced(tenantDir string) map[string]bool {
+	referenced := map[string]bool{}
+	manifestRoot := filepath.Join(tenantDir, "workspaces")
+	_ = filepath.WalkDir(manifestRoot, func(p string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() || !strings.HasSuffix(d.Name(), ".json") {
+			return nil
+		}
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return nil
+		}
+		var m Manifest
+		if json.Unmarshal(data, &m) != nil {
+			return nil
+		}
+		for _, e := range m.Entries {
+			if e.SHA256 != "" {
+				referenced[e.SHA256] = true
+			}
+		}
+		return nil
+	})
+	return referenced
+}
+
 // Sweep deletes blobs that are not referenced by any manifest on disk and are
 // older than minAge. The age guard protects blobs uploaded by an in-flight
 // turn that has not written its manifest yet.
@@ -226,27 +251,7 @@ func (l *Local) Sweep(_ context.Context, minAge time.Duration) (int, error) {
 			continue
 		}
 		tenantDir := filepath.Join(tenantsDir, t.Name())
-		referenced := map[string]bool{}
-		manifestRoot := filepath.Join(tenantDir, "workspaces")
-		_ = filepath.WalkDir(manifestRoot, func(p string, d os.DirEntry, err error) error {
-			if err != nil || d.IsDir() || !strings.HasSuffix(d.Name(), ".json") {
-				return nil
-			}
-			data, err := os.ReadFile(p)
-			if err != nil {
-				return nil
-			}
-			var m Manifest
-			if json.Unmarshal(data, &m) != nil {
-				return nil
-			}
-			for _, e := range m.Entries {
-				if e.SHA256 != "" {
-					referenced[e.SHA256] = true
-				}
-			}
-			return nil
-		})
+		referenced := l.collectReferenced(tenantDir)
 		blobRoot := filepath.Join(tenantDir, "blobs")
 		_ = filepath.WalkDir(blobRoot, func(p string, d os.DirEntry, err error) error {
 			if err != nil || d.IsDir() {
@@ -265,6 +270,35 @@ func (l *Local) Sweep(_ context.Context, minAge time.Duration) (int, error) {
 			}
 			return nil
 		})
+	}
+	return deleted, nil
+}
+
+// RemoveUnreferencedBlobs immediately removes specific blobs when no manifest
+// in the tenant references them (used after failed/aborted turns and erasure).
+func (l *Local) RemoveUnreferencedBlobs(_ context.Context, tenantID string, shas []string) (int, error) {
+	if len(shas) == 0 {
+		return 0, nil
+	}
+	tenantDir := filepath.Join(l.dir, "tenants", tenantID)
+	if _, err := os.Stat(tenantDir); os.IsNotExist(err) {
+		return 0, nil
+	}
+	referenced := l.collectReferenced(tenantDir)
+	seen := map[string]bool{}
+	deleted := 0
+	for _, sha := range shas {
+		if sha == "" || seen[sha] || referenced[sha] {
+			continue
+		}
+		seen[sha] = true
+		full, err := l.blobPath(tenantID, sha)
+		if err != nil {
+			continue
+		}
+		if err := os.Remove(full); err == nil {
+			deleted++
+		}
 	}
 	return deleted, nil
 }

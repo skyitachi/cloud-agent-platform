@@ -74,6 +74,13 @@ func (a *API) addSessionMember(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		userID = u.ID
+		if _, err := a.Directory.GetMembership(r.Context(), p.TenantID, userID); errors.Is(err, store.ErrNotFound) {
+			writeErr(w, http.StatusBadRequest, "user is not a member of this tenant")
+			return
+		} else if err != nil {
+			writeErr(w, http.StatusInternalServerError, "membership: "+err.Error())
+			return
+		}
 	} else {
 		email := strings.TrimSpace(req.Email)
 		if email == "" {

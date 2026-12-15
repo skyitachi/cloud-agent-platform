@@ -129,3 +129,35 @@ func TestLocalSweepAndDeleteManifest(t *testing.T) {
 		t.Fatalf("GetManifest after delete = %v", err)
 	}
 }
+
+func TestLocalRemoveUnreferencedBlobs(t *testing.T) {
+	ctx := context.Background()
+	st, err := NewLocal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	keepData := "keep"
+	keepSha := shaOf(keepData)
+	orphanData := "orphan"
+	orphanSha := shaOf(orphanData)
+	for sha, data := range map[string]string{keepSha: keepData, orphanSha: orphanData} {
+		if err := st.PutBlob(ctx, "t1", sha, bytes.NewBufferString(data)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := st.PutManifest(ctx, "t1", "ws_1", 1, Manifest{
+		Version: 1, Entries: []Entry{{Path: "a.txt", Type: "file", SHA256: keepSha}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	n, err := st.RemoveUnreferencedBlobs(ctx, "t1", []string{keepSha, orphanSha})
+	if err != nil || n != 1 {
+		t.Fatalf("RemoveUnreferencedBlobs = %d, %v; want 1", n, err)
+	}
+	if ok, _ := st.HasBlob(ctx, "t1", keepSha); !ok {
+		t.Fatal("referenced blob removed")
+	}
+	if ok, _ := st.HasBlob(ctx, "t1", orphanSha); ok {
+		t.Fatal("orphan blob survived")
+	}
+}

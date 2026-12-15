@@ -121,8 +121,12 @@ func (a *API) listSessions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	wid := strings.TrimSpace(r.URL.Query().Get("workspace_id"))
+	includeArchived := r.URL.Query().Get("include_archived") == "1"
 	filtered := make([]contracts.Session, 0, len(sessions))
 	for _, s := range sessions {
+		if s.Status == contracts.SessionArchived && !includeArchived {
+			continue
+		}
 		if wid != "" && s.WorkspaceID != wid {
 			continue
 		}

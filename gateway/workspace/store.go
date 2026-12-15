@@ -42,8 +42,11 @@ type Store interface {
 	PutManifest(ctx context.Context, tenantID, workspaceID string, version int64, m Manifest) (string, error)
 	// GetManifest loads a manifest by the URI returned from PutManifest.
 	GetManifest(ctx context.Context, uri string) (Manifest, error)
-	// DeleteManifest removes a manifest object (used by version GC).
+	// DeleteManifest removes a manifest object (used by version GC/erasure).
 	DeleteManifest(ctx context.Context, uri string) error
+	// RemoveUnreferencedBlobs deletes the given blobs from the tenant pool
+	// only if no remaining manifest in that tenant references them.
+	RemoveUnreferencedBlobs(ctx context.Context, tenantID string, shas []string) (int, error)
 }
 
 // Hydrate/Dehydrate request/response shapes exchanged with the sandbox

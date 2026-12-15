@@ -572,3 +572,17 @@ func (p *Postgres) TouchUserAPIKey(ctx context.Context, keyID string) error {
 		UPDATE user_api_keys SET last_used_at=now() WHERE id=$1`, keyID)
 	return err
 }
+
+func (p *Postgres) DeleteWorkspaceBindings(ctx context.Context, workspaceID string) error {
+	if _, err := p.pool.Exec(ctx, `DELETE FROM channel_workspace_bindings WHERE workspace_id=$1`, workspaceID); err != nil {
+		return err
+	}
+	_, err := p.pool.Exec(ctx, `DELETE FROM workspace_binding_codes WHERE workspace_id=$1`, workspaceID)
+	return err
+}
+
+func (p *Postgres) DeleteSessionMembers(ctx context.Context, tenantID, sessionID string) error {
+	_, err := p.pool.Exec(ctx, `
+		DELETE FROM session_members WHERE tenant_id=$1 AND session_id=$2`, tenantID, sessionID)
+	return err
+}

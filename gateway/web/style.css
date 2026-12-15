@@ -766,6 +766,31 @@ button {
   transform: none;
 }
 
+.send .stop-icon {
+  display: none;
+}
+
+.send.stop {
+  background: var(--surface-3);
+  color: var(--text);
+  box-shadow: none;
+}
+
+.send.stop .send-icon {
+  display: none;
+}
+
+.send.stop .stop-icon {
+  display: block;
+  fill: currentColor;
+  stroke: none;
+}
+
+.composer:focus-within {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+  box-shadow: 0 0 0 3px var(--accent-soft), var(--shadow);
+}
+
 .composer-hint {
   grid-column: 1 / -1;
   padding: 1px 6px 0;

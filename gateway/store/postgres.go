@@ -1766,3 +1766,145 @@ func (p *Postgres) ListAudit(ctx context.Context, tenantID string, limit int) ([
 	}
 	return out, rows.Err()
 }
+
+func (p *Postgres) ArchiveSession(ctx context.Context, tenantID, sessionID string) error {
+	tag, err := p.pool.Exec(ctx, `
+		UPDATE sessions SET status='archived', updated_at=now()
+		WHERE tenant_id=$1 AND id=$2`, tenantID, sessionID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (p *Postgres) DeleteSession(ctx context.Context, tenantID, sessionID string) ([]string, error) {
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	rows, err := tx.Query(ctx, `
+		SELECT s3_uri FROM snapshots WHERE tenant_id=$1 AND session_id=$2 AND s3_uri <> ''`,
+		tenantID, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	var uris []string
+	for rows.Next() {
+		var uri string
+		if err := rows.Scan(&uri); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		uris = append(uris, uri)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	tag, err := tx.Exec(ctx, `DELETE FROM sessions WHERE tenant_id=$1 AND id=$2`, tenantID, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	if tag.RowsAffected() == 0 {
+		return nil, ErrNotFound
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return uris, nil
+}
+
+func (p *Postgres) ListSessionsByWorkspace(ctx context.Context, tenantID, workspaceID string) ([]contracts.Session, error) {
+	rows, err := p.pool.Query(ctx, `
+		SELECT id, tenant_id, agent_id, owner_id, status, title, workspace_ref, workspace_id, created_at, updated_at
+		FROM sessions WHERE tenant_id=$1 AND workspace_id=$2 ORDER BY created_at`, tenantID, workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []contracts.Session
+	for rows.Next() {
+		s, err := scanSession(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
+func (p *Postgres) ListDeletedWorkspacesBefore(ctx context.Context, before time.Time) ([]contracts.Workspace, error) {
+	rows, err := p.pool.Query(ctx, `
+		SELECT `+workspaceCols+` FROM workspaces
+		WHERE status='deleted' AND COALESCE(deleted_at, updated_at) < $1
+		ORDER BY COALESCE(deleted_at, updated_at)`, before)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []contracts.Workspace
+	for rows.Next() {
+		w, err := scanWorkspace(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, w)
+	}
+	return out, rows.Err()
+}
+
+func (p *Postgres) PurgeWorkspace(ctx context.Context, tenantID, workspaceID string) ([]string, error) {
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	var exists bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS(SELECT 1 FROM workspaces WHERE tenant_id=$1 AND id=$2)`,
+		tenantID, workspaceID).Scan(&exists); err != nil {
+		return nil, err
+	}
+	if !exists {
+		return nil, ErrNotFound
+	}
+	var hasSessions bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS(SELECT 1 FROM sessions WHERE tenant_id=$1 AND workspace_id=$2)`,
+		tenantID, workspaceID).Scan(&hasSessions); err != nil {
+		return nil, err
+	}
+	if hasSessions {
+		return nil, ErrConflict
+	}
+	rows, err := tx.Query(ctx, `
+		SELECT manifest_uri FROM workspace_snapshots WHERE tenant_id=$1 AND workspace_id=$2`,
+		tenantID, workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	var uris []string
+	for rows.Next() {
+		var uri string
+		if err := rows.Scan(&uri); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		uris = append(uris, uri)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM workspaces WHERE tenant_id=$1 AND id=$2`, tenantID, workspaceID); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return uris, nil
+}

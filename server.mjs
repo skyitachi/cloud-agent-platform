@@ -332,8 +332,16 @@ async function clearWorkspaceForHydrate(workspaceDir) {
   }
 }
 
+function payloadWorkspaceDir(payload) {
+  const dir = path.resolve(payload.workspace || BASE_DIR);
+  if (dir !== BASE_DIR) {
+    throw new Error("workspace path must stay at " + BASE_DIR);
+  }
+  return dir;
+}
+
 async function hydrateWorkspace(payload) {
-  const workspaceDir = path.resolve(payload.workspace || BASE_DIR);
+  const workspaceDir = payloadWorkspaceDir(payload);
   await fsp.mkdir(workspaceDir, { recursive: true });
   const manifest = await fetchWorkspaceManifest(payload);
   const entries = manifest.entries || [];
@@ -422,7 +430,7 @@ async function hashFile(full) {
 }
 
 async function dehydrateWorkspace(payload) {
-  const workspaceDir = path.resolve(payload.workspace || BASE_DIR);
+  const workspaceDir = payloadWorkspaceDir(payload);
   await fsp.mkdir(workspaceDir, { recursive: true });
   const manifest = await fetchWorkspaceManifest(payload);
   const baseByPath = new Map();
@@ -593,6 +601,9 @@ const server = http.createServer(async (req, res) => {
       }
 
       const workspace = path.resolve(payload.workspace || BASE_DIR);
+      if (workspace !== BASE_DIR) {
+        return send(res, 400, { message: "workspace must stay at " + BASE_DIR });
+      }
       const agentHome = path.resolve(payload.agent_home || process.env.HOME || "/home/node");
       try {
         fs.mkdirSync(workspace, { recursive: true });
