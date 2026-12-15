@@ -1318,10 +1318,13 @@ func (p *Postgres) PruneWorkspaceSnapshots(ctx context.Context, tenantID, worksp
 func (p *Postgres) GetAgent(ctx context.Context, tenantID, agentID string) (contracts.Agent, error) {
 	var a contracts.Agent
 	var model, systemPrompt pgtype.Text
+	var policyRaw []byte
 	err := p.pool.QueryRow(ctx, `
-		SELECT id, tenant_id, name, harness_type, model, created_at, updated_at
+		SELECT id, tenant_id, name, harness_type, model, system_prompt,
+		       COALESCE(policy_json, '{}'::jsonb), created_at, updated_at
 		FROM agents WHERE tenant_id=$1 AND id=$2`, tenantID, agentID,
-	).Scan(&a.ID, &a.TenantID, &a.Name, &a.HarnessType, &model, &a.CreatedAt, &a.UpdatedAt)
+	).Scan(&a.ID, &a.TenantID, &a.Name, &a.HarnessType, &model,
+		&systemPrompt, &policyRaw, &a.CreatedAt, &a.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return a, ErrNotFound
 	}
@@ -1331,7 +1334,12 @@ func (p *Postgres) GetAgent(ctx context.Context, tenantID, agentID string) (cont
 	if model.Valid {
 		a.Model = model.String
 	}
-	_ = systemPrompt
+	if systemPrompt.Valid {
+		a.SystemPrompt = systemPrompt.String
+	}
+	if len(policyRaw) > 0 {
+		_ = json.Unmarshal(policyRaw, &a.Policy)
+	}
 	return a, nil
 }
 

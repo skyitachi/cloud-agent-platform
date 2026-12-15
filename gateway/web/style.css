@@ -1333,3 +1333,35 @@ button {
   border-color: transparent;
   color: #fff;
 }
+
+.usage-totals {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.usage-card {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface-2);
+}
+
+.usage-card strong {
+  font-size: 16px;
+}
+
+.usage-card span {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+@media (max-width: 640px) {
+  .usage-totals {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}

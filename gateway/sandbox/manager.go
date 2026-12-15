@@ -212,7 +212,8 @@ acquired:
 		return
 	}
 
-	harness, model := m.agentConfig(ctx, sess)
+	resolved := m.agentConfig(ctx, sess)
+	harness, model := resolved.harness, resolved.model
 	expectedWS, expectedCP, err := m.restore(ctx, sess, workspaceID, turnID)
 	if err != nil {
 		m.fail(tenantID, sessionID, turnID, "restore snapshot: "+err.Error())
@@ -235,7 +236,7 @@ acquired:
 		return
 	}
 
-	req, err := m.turnRequest(ctx, tenantID, sessionID, turnID, harness, model)
+	req, err := m.turnRequest(ctx, tenantID, sessionID, turnID, resolved)
 	if err != nil {
 		m.fail(tenantID, sessionID, turnID, "build turn request: "+err.Error())
 		return
@@ -288,27 +289,36 @@ acquired:
 	}
 }
 
-// agentConfig resolves the session agent's harness and model, falling back to
-// gateway defaults when the agent row is missing or fields are empty.
-func (m *Manager) agentConfig(ctx context.Context, sess contracts.Session) (string, string) {
-	harness, model := m.cfg.Harness, m.cfg.Model
+type resolvedAgent struct {
+	harness      string
+	model        string
+	systemPrompt string
+	policy       contracts.Policy
+}
+
+// agentConfig resolves the session agent's harness, model, system prompt and
+// policy, falling back to gateway defaults when the agent row is missing.
+func (m *Manager) agentConfig(ctx context.Context, sess contracts.Session) resolvedAgent {
+	cfg := resolvedAgent{harness: m.cfg.Harness, model: m.cfg.Model}
 	if sess.AgentID != "" {
 		if a, err := m.store.GetAgent(ctx, sess.TenantID, sess.AgentID); err == nil {
 			if strings.TrimSpace(a.HarnessType) != "" {
-				harness = a.HarnessType
+				cfg.harness = a.HarnessType
 			}
 			if strings.TrimSpace(a.Model) != "" {
-				model = a.Model
+				cfg.model = a.Model
 			}
+			cfg.systemPrompt = a.SystemPrompt
+			cfg.policy = a.Policy
 		}
 	}
-	if harness == "" {
-		harness = "claude-agent-sdk"
+	if cfg.harness == "" {
+		cfg.harness = "claude-agent-sdk"
 	}
-	return harness, model
+	return cfg
 }
 
-func (m *Manager) turnRequest(ctx context.Context, tenantID, sessionID, turnID, harness, model string) (contracts.TurnRequest, error) {
+func (m *Manager) turnRequest(ctx context.Context, tenantID, sessionID, turnID string, cfg resolvedAgent) (contracts.TurnRequest, error) {
 	msgs, err := m.store.ListMessages(ctx, tenantID, sessionID, 200)
 	if err != nil {
 		return contracts.TurnRequest{}, err
@@ -326,21 +336,22 @@ func (m *Manager) turnRequest(ctx context.Context, tenantID, sessionID, turnID, 
 		return contracts.TurnRequest{}, fmt.Errorf("user message for turn %s not found", turnID)
 	}
 	req := contracts.TurnRequest{
-		SessionID:   sessionID,
-		TurnID:      turnID,
-		HarnessType: harness,
-		Input:       input,
-		History:     history,
-		Policy:      contracts.Policy{},
-		Workspace:   "/workspace",
-		AgentHome:   "/agent-home",
-		Model:       model,
-		MaxTurns:    30,
+		SessionID:    sessionID,
+		TurnID:       turnID,
+		HarnessType:  cfg.harness,
+		Input:        input,
+		History:      history,
+		Policy:       cfg.policy,
+		Workspace:    "/workspace",
+		AgentHome:    "/agent-home",
+		SystemPrompt: cfg.systemPrompt,
+		Model:        cfg.model,
+		MaxTurns:     30,
 	}
 	if ver, err := m.store.GetSessionVersion(ctx, tenantID, sessionID); err == nil &&
-		ver.NativeID != "" && (ver.NativeHarness == "" || ver.NativeHarness == harness) {
+		ver.NativeID != "" && (ver.NativeHarness == "" || ver.NativeHarness == cfg.harness) {
 		req.Resume = &contracts.ResumeState{
-			HarnessType:   harness,
+			HarnessType:   cfg.harness,
 			NativeID:      ver.NativeID,
 			HeadMessageID: ver.HeadMessageID,
 		}

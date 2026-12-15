@@ -20,6 +20,10 @@ type Store interface {
 	UpdateMemberRole(ctx context.Context, tenantID, userID, role string) error
 	RemoveMember(ctx context.Context, tenantID, userID string) error
 	ListAgents(ctx context.Context, tenantID string) ([]contracts.Agent, error)
+	GetAgent(ctx context.Context, tenantID, agentID string) (contracts.Agent, error)
+	CreateAgent(ctx context.Context, a contracts.Agent) error
+	UpdateAgent(ctx context.Context, a contracts.Agent) error
+	DeleteAgent(ctx context.Context, tenantID, agentID string) error
 
 	// External channel identity and conversation bindings.
 	GetIdentityLink(ctx context.Context, provider, externalUID string) (contracts.IdentityLink, error)

@@ -30,13 +30,15 @@ type Member struct {
 
 // Agent is an agent configuration visible to the tenant.
 type Agent struct {
-	ID          string    `json:"agent_id"`
-	TenantID    string    `json:"tenant_id"`
-	Name        string    `json:"name"`
-	HarnessType string    `json:"harness_type"`
-	Model       string    `json:"model,omitempty"`
-	CreatedAt   time.Time `json:"created_at"`
-	UpdatedAt   time.Time `json:"updated_at"`
+	ID           string    `json:"agent_id"`
+	TenantID     string    `json:"tenant_id"`
+	Name         string    `json:"name"`
+	HarnessType  string    `json:"harness_type"`
+	Model        string    `json:"model,omitempty"`
+	SystemPrompt string    `json:"system_prompt,omitempty"`
+	Policy       Policy    `json:"policy,omitempty"`
+	CreatedAt    time.Time `json:"created_at"`
+	UpdatedAt    time.Time `json:"updated_at"`
 }
 
 // IdentityLink maps an external channel identity to a platform user.

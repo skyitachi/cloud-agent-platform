@@ -126,6 +126,7 @@ function buildOptions(req, settings, ctx) {
         `You are running inside an isolated container. workspace=${req.workspace}, ` +
         `agent_home=${req.agent_home}. Only read and write files under the workspace. ` +
         `Never attempt to access /config, /home, /root, or any path outside the workspace.` +
+        (req.system_prompt ? `\n\n${req.system_prompt}` : "") +
         skillPrompt(req),
     },
   };

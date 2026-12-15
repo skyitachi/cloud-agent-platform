@@ -19,6 +19,9 @@ const state = {
   sessionMembers: [],
   skills: [],
   editingSkillId: null,
+  editingAgentId: null,
+  usage: null,
+  audit: [],
   members: [],
   membersOpen: false,
   source: null,
@@ -46,6 +49,9 @@ const workspaceModal = $("workspace-modal");
 const sessionMembersModal = $("session-members-modal");
 const loginModal = $("login-modal");
 const skillsModal = $("skills-modal");
+const agentsModal = $("agents-modal");
+const usageModal = $("usage-modal");
+const auditModal = $("audit-modal");
 const agentSelect = $("agent-select");
 const sessionListEl = $("session-list");
 const sessionCountEl = $("session-count");
@@ -1413,6 +1419,224 @@ async function deleteSkill(skill) {
   }
 }
 
+function renderAgentsList() {
+  const list = $("agents-list");
+  list.replaceChildren();
+  if (state.agents.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "session-empty";
+    empty.textContent = "还没有 Agent";
+    list.appendChild(empty);
+    return;
+  }
+  for (const a of state.agents) {
+    const row = document.createElement("div");
+    row.className = "member-row";
+    const meta = document.createElement("div");
+    meta.className = "member-meta";
+    const name = document.createElement("strong");
+    name.textContent = a.name || a.agent_id;
+    const detail = document.createElement("span");
+    detail.textContent =
+      (a.harness_type || "claude-agent-sdk") +
+      (a.model ? " · " + a.model : "") +
+      (a.policy?.allowed_tools?.length ? " · tools: " + a.policy.allowed_tools.join(",") : "");
+    meta.append(name, detail);
+    row.appendChild(meta);
+    if (canManage()) {
+      const edit = document.createElement("button");
+      edit.type = "button";
+      edit.className = "member-key-btn";
+      edit.textContent = "编辑";
+      edit.addEventListener("click", () => editAgent(a));
+      const del = document.createElement("button");
+      del.type = "button";
+      del.className = "member-remove";
+      del.textContent = "删除";
+      del.addEventListener("click", () => removeAgent(a));
+      row.append(edit, del);
+    }
+    list.appendChild(row);
+  }
+}
+
+function openAgentsModal() {
+  agentsModal.hidden = false;
+  resetAgentForm();
+  renderAgentsList();
+}
+
+function closeAgentsModal() {
+  agentsModal.hidden = true;
+}
+
+function resetAgentForm() {
+  state.editingAgentId = null;
+  $("agent-form").reset();
+  $("agent-save-btn").textContent = "创建 Agent";
+  $("agent-cancel-btn").hidden = true;
+}
+
+function editAgent(agent) {
+  state.editingAgentId = agent.agent_id;
+  $("agent-name").value = agent.name || "";
+  $("agent-harness").value = agent.harness_type || "";
+  $("agent-model").value = agent.model || "";
+  $("agent-prompt").value = agent.system_prompt || "";
+  $("agent-tools").value = (agent.policy?.allowed_tools || []).join(", ");
+  $("agent-save-btn").textContent = "保存修改";
+  $("agent-cancel-btn").hidden = false;
+}
+
+async function submitAgent(event) {
+  event.preventDefault();
+  const name = $("agent-name").value.trim();
+  if (!name) return;
+  const harness_type = $("agent-harness").value.trim() || "claude-agent-sdk";
+  const model = $("agent-model").value.trim();
+  const system_prompt = $("agent-prompt").value;
+  const tools = $("agent-tools").value
+    .split(",")
+    .map((x) => x.trim())
+    .filter(Boolean);
+  const payload = {
+    name,
+    harness_type,
+    model,
+    system_prompt,
+    policy: { allowed_tools: tools },
+  };
+  try {
+    if (state.editingAgentId) {
+      await api("/api/v1/agents/" + encodeURIComponent(state.editingAgentId), {
+        method: "PATCH",
+        body: JSON.stringify(payload),
+      });
+      toast("Agent 已更新");
+    } else {
+      await api("/api/v1/agents", { method: "POST", body: JSON.stringify(payload) });
+      toast("Agent 已创建");
+    }
+    resetAgentForm();
+    await loadAgents();
+    renderAgentsList();
+  } catch (err) {
+    toast("保存失败：" + err.message);
+  }
+}
+
+async function removeAgent(agent) {
+  if (!confirm("确定删除 Agent " + (agent.name || agent.agent_id) + "？")) return;
+  try {
+    await api("/api/v1/agents/" + encodeURIComponent(agent.agent_id), { method: "DELETE" });
+    toast("已删除");
+    await loadAgents();
+    renderAgentsList();
+  } catch (err) {
+    toast("删除失败：" + err.message);
+  }
+}
+
+function formatNumber(n) {
+  return Number(n || 0).toLocaleString();
+}
+
+function openUsageModal() {
+  usageModal.hidden = false;
+  $("usage-totals").textContent = "加载中…";
+  $("usage-list").replaceChildren();
+  api("/api/v1/usage?limit=100")
+    .then((data) => {
+      state.usage = data;
+      const t = data.totals || {};
+      const totals = $("usage-totals");
+      totals.replaceChildren();
+      const cards = [
+        ["请求数", formatNumber(t.records)],
+        ["输入 Tokens", formatNumber(t.input_tokens)],
+        ["输出 Tokens", formatNumber(t.output_tokens)],
+        ["缓存读取", formatNumber(t.cache_read_tokens)],
+      ];
+      for (const [label, value] of cards) {
+        const card = document.createElement("div");
+        card.className = "usage-card";
+        const strong = document.createElement("strong");
+        strong.textContent = value;
+        const span = document.createElement("span");
+        span.textContent = label;
+        card.append(strong, span);
+        totals.appendChild(card);
+      }
+      const list = $("usage-list");
+      for (const r of data.records || []) {
+        const row = document.createElement("div");
+        row.className = "member-row";
+        const meta = document.createElement("div");
+        meta.className = "member-meta";
+        const title = document.createElement("strong");
+        title.textContent =
+          (r.model || "default") + " · in " + formatNumber(r.input_tokens) +
+          " / out " + formatNumber(r.output_tokens);
+        const sub = document.createElement("span");
+        sub.textContent =
+          (r.session_id || "") + (r.agent_id ? " · " + r.agent_id : "") +
+          " · " + formatTime(r.created_at);
+        meta.append(title, sub);
+        row.appendChild(meta);
+        list.appendChild(row);
+      }
+    })
+    .catch((err) => {
+      $("usage-totals").textContent = "加载失败：" + err.message;
+    });
+}
+
+function closeUsageModal() {
+  usageModal.hidden = true;
+}
+
+function openAuditModal() {
+  auditModal.hidden = false;
+  const list = $("audit-list");
+  list.replaceChildren();
+  api("/api/v1/audit?limit=100")
+    .then((data) => {
+      state.audit = data.entries || [];
+      if (state.audit.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "session-empty";
+        empty.textContent = "还没有审计记录";
+        list.appendChild(empty);
+        return;
+      }
+      for (const e of state.audit) {
+        const row = document.createElement("div");
+        row.className = "member-row";
+        const meta = document.createElement("div");
+        meta.className = "member-meta";
+        const title = document.createElement("strong");
+        title.textContent = e.action + (e.target ? " · " + e.target : "");
+        const sub = document.createElement("span");
+        sub.textContent =
+          (e.actor_id || "-") + " · " + formatTime(e.created_at) +
+          (e.detail ? " · " + e.detail.slice(0, 160) : "");
+        meta.append(title, sub);
+        row.appendChild(meta);
+        list.appendChild(row);
+      }
+    })
+    .catch((err) => {
+      const empty = document.createElement("div");
+      empty.className = "session-empty";
+      empty.textContent = "加载失败：" + err.message;
+      list.appendChild(empty);
+    });
+}
+
+function closeAuditModal() {
+  auditModal.hidden = true;
+}
+
 /* ---------------- theme / layout ---------------- */
 
 function effectiveTheme() {
@@ -1483,6 +1707,23 @@ function bind() {
   });
   $("ws-feishu-bind").addEventListener("click", bindWorkspaceFeishu);
   $("ws-fork-btn").addEventListener("click", forkWorkspace);
+  $("agents-btn").addEventListener("click", openAgentsModal);
+  $("agents-close").addEventListener("click", closeAgentsModal);
+  agentsModal.addEventListener("click", (e) => {
+    if (e.target === agentsModal) closeAgentsModal();
+  });
+  $("agent-form").addEventListener("submit", submitAgent);
+  $("agent-cancel-btn").addEventListener("click", resetAgentForm);
+  $("usage-btn").addEventListener("click", openUsageModal);
+  $("usage-close").addEventListener("click", closeUsageModal);
+  usageModal.addEventListener("click", (e) => {
+    if (e.target === usageModal) closeUsageModal();
+  });
+  $("audit-btn").addEventListener("click", openAuditModal);
+  $("audit-close").addEventListener("click", closeAuditModal);
+  auditModal.addEventListener("click", (e) => {
+    if (e.target === auditModal) closeAuditModal();
+  });
   $("skills-btn").addEventListener("click", openSkillsModal);
   $("skills-close").addEventListener("click", closeSkillsModal);
   skillsModal.addEventListener("click", (e) => {

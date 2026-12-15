@@ -161,19 +161,20 @@ type LLMBinding struct {
 
 // TurnRequest is the JSON body of POST /v1/turns on the pod runtime.
 type TurnRequest struct {
-	SessionID   string       `json:"session_id"`
-	TurnID      string       `json:"turn_id"`
-	HarnessType string       `json:"harness_type,omitempty"`
-	Input       Message      `json:"input"`
-	History     []Message    `json:"history,omitempty"`
-	Skills      []SkillSpec  `json:"skills,omitempty"`
-	Policy      Policy       `json:"policy"`
-	Workspace   string       `json:"workspace"`
-	AgentHome   string       `json:"agent_home"`
-	Resume      *ResumeState `json:"resume,omitempty"`
-	LLM         *LLMBinding  `json:"llm,omitempty"`
-	Model       string       `json:"model,omitempty"`
-	MaxTurns    int          `json:"max_turns,omitempty"`
+	SessionID    string       `json:"session_id"`
+	TurnID       string       `json:"turn_id"`
+	HarnessType  string       `json:"harness_type,omitempty"`
+	Input        Message      `json:"input"`
+	History      []Message    `json:"history,omitempty"`
+	Skills       []SkillSpec  `json:"skills,omitempty"`
+	Policy       Policy       `json:"policy"`
+	Workspace    string       `json:"workspace"`
+	AgentHome    string       `json:"agent_home"`
+	SystemPrompt string       `json:"system_prompt,omitempty"`
+	Resume       *ResumeState `json:"resume,omitempty"`
+	LLM          *LLMBinding  `json:"llm,omitempty"`
+	Model        string       `json:"model,omitempty"`
+	MaxTurns     int          `json:"max_turns,omitempty"`
 }
 
 // Usage is the token accounting for a turn.

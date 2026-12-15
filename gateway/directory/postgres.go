@@ -2,6 +2,7 @@ package directory
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"time"
 
@@ -180,9 +181,30 @@ func (p *Postgres) RemoveMember(ctx context.Context, tenantID, userID string) er
 	return nil
 }
 
+func scanAgent(row interface{ Scan(dest ...any) error }) (contracts.Agent, error) {
+	var a contracts.Agent
+	var model, systemPrompt pgtype.Text
+	var policyRaw []byte
+	if err := row.Scan(&a.ID, &a.TenantID, &a.Name, &a.HarnessType, &model,
+		&systemPrompt, &policyRaw, &a.CreatedAt, &a.UpdatedAt); err != nil {
+		return a, err
+	}
+	if model.Valid {
+		a.Model = model.String
+	}
+	if systemPrompt.Valid {
+		a.SystemPrompt = systemPrompt.String
+	}
+	if len(policyRaw) > 0 {
+		_ = json.Unmarshal(policyRaw, &a.Policy)
+	}
+	return a, nil
+}
+
 func (p *Postgres) ListAgents(ctx context.Context, tenantID string) ([]contracts.Agent, error) {
 	rows, err := p.pool.Query(ctx, `
-		SELECT id, tenant_id, name, harness_type, model, created_at, updated_at
+		SELECT id, tenant_id, name, harness_type, model, system_prompt,
+		       COALESCE(policy_json, '{}'::jsonb), created_at, updated_at
 		FROM agents WHERE tenant_id=$1 ORDER BY name`, tenantID)
 	if err != nil {
 		return nil, err
@@ -190,17 +212,89 @@ func (p *Postgres) ListAgents(ctx context.Context, tenantID string) ([]contracts
 	defer rows.Close()
 	var out []contracts.Agent
 	for rows.Next() {
-		var a contracts.Agent
-		var model pgtype.Text
-		if err := rows.Scan(&a.ID, &a.TenantID, &a.Name, &a.HarnessType, &model, &a.CreatedAt, &a.UpdatedAt); err != nil {
+		a, err := scanAgent(rows)
+		if err != nil {
 			return nil, err
-		}
-		if model.Valid {
-			a.Model = model.String
 		}
 		out = append(out, a)
 	}
 	return out, rows.Err()
+}
+
+func (p *Postgres) GetAgent(ctx context.Context, tenantID, agentID string) (contracts.Agent, error) {
+	a, err := scanAgent(p.pool.QueryRow(ctx, `
+		SELECT id, tenant_id, name, harness_type, model, system_prompt,
+		       COALESCE(policy_json, '{}'::jsonb), created_at, updated_at
+		FROM agents WHERE tenant_id=$1 AND id=$2`, tenantID, agentID))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return a, store.ErrNotFound
+	}
+	return a, err
+}
+
+func (p *Postgres) CreateAgent(ctx context.Context, a contracts.Agent) error {
+	if a.CreatedAt.IsZero() {
+		a.CreatedAt = time.Now().UTC()
+	}
+	if a.UpdatedAt.IsZero() {
+		a.UpdatedAt = a.CreatedAt
+	}
+	policy, err := json.Marshal(a.Policy)
+	if err != nil {
+		return err
+	}
+	_, err = p.pool.Exec(ctx, `
+		INSERT INTO agents (id, tenant_id, name, harness_type, model, system_prompt, policy_json, created_at, updated_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+		a.ID, a.TenantID, a.Name, a.HarnessType, textOrNilDir(a.Model),
+		textOrNilDir(a.SystemPrompt), policy, a.CreatedAt, a.UpdatedAt)
+	if err != nil {
+		if pgErr, ok := err.(interface{ SQLState() string }); ok && pgErr.SQLState() == "23505" {
+			return store.ErrConflict
+		}
+	}
+	return err
+}
+
+func (p *Postgres) UpdateAgent(ctx context.Context, a contracts.Agent) error {
+	policy, err := json.Marshal(a.Policy)
+	if err != nil {
+		return err
+	}
+	tag, err := p.pool.Exec(ctx, `
+		UPDATE agents
+		SET name=$3, harness_type=$4, model=$5, system_prompt=$6, policy_json=$7, updated_at=now()
+		WHERE tenant_id=$1 AND id=$2`,
+		a.TenantID, a.ID, a.Name, a.HarnessType, textOrNilDir(a.Model),
+		textOrNilDir(a.SystemPrompt), policy)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return store.ErrNotFound
+	}
+	return nil
+}
+
+func (p *Postgres) DeleteAgent(ctx context.Context, tenantID, agentID string) error {
+	tag, err := p.pool.Exec(ctx, `DELETE FROM agents WHERE tenant_id=$1 AND id=$2`, tenantID, agentID)
+	if err != nil {
+		if pgErr, ok := err.(interface{ SQLState() string }); ok && pgErr.SQLState() == "23503" {
+			return store.ErrConflict
+		}
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return store.ErrNotFound
+	}
+	return nil
+}
+
+func textOrNilDir(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
 }
 
 func (p *Postgres) GetIdentityLink(ctx context.Context, provider, externalUID string) (contracts.IdentityLink, error) {

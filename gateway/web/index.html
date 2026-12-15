@@ -62,6 +62,12 @@
           </div>
         </div>
         <div class="footer-actions">
+          <button class="icon-btn" id="usage-btn" title="用量" aria-label="用量">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg>
+          </button>
+          <button class="icon-btn" id="audit-btn" title="审计日志" aria-label="审计日志">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 4h8l4 4v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Z"/><path d="M9 9h6M9 13h6M9 17h4"/></svg>
+          </button>
           <button class="icon-btn" id="skills-btn" title="Skills" aria-label="Skills">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v16H6.5A2.5 2.5 0 0 0 4 21.5Z"/><path d="M4 5.5v16"/><path d="M8 7h8M8 11h6"/></svg>
           </button>
@@ -90,6 +96,9 @@
           <p id="session-sub" class="muted">与你的 Agent 开始协作</p>
         </div>
         <div class="topbar-actions">
+          <button class="icon-btn" id="agents-btn" type="button" title="Agent 管理" aria-label="Agent 管理">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="8" width="16" height="11" rx="2"/><path d="M12 8V5M9 13h.01M15 13h.01M9 16h6"/></svg>
+          </button>
           <button class="icon-btn" id="workspace-files-btn" type="button" title="工作区文件" aria-label="工作区文件">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>
           </button>
@@ -259,6 +268,57 @@
           <button type="button" id="skill-cancel-btn" hidden>取消编辑</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <div class="modal" id="agents-modal" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="agents-title">
+      <header class="modal-head">
+        <div>
+          <h2 id="agents-title">Agent 管理</h2>
+          <p class="muted">配置 Harness、模型、系统提示与工具策略</p>
+        </div>
+        <button class="icon-btn" id="agents-close" aria-label="关闭">✕</button>
+      </header>
+      <div class="members" id="agents-list"></div>
+      <form class="skill-form" id="agent-form">
+        <input id="agent-name" type="text" placeholder="Agent 名称" required>
+        <input id="agent-harness" type="text" placeholder="harness_type（默认 claude-agent-sdk）">
+        <input id="agent-model" type="text" placeholder="模型（留空使用网关默认）">
+        <textarea id="agent-prompt" rows="3" placeholder="附加系统提示（system prompt，可选）"></textarea>
+        <input id="agent-tools" type="text" placeholder="允许工具（逗号分隔，可选，例如 Bash,Read,Edit）">
+        <div class="skill-form-actions">
+          <button class="primary" type="submit" id="agent-save-btn">创建 Agent</button>
+          <button type="button" id="agent-cancel-btn" hidden>取消编辑</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div class="modal" id="usage-modal" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="usage-title">
+      <header class="modal-head">
+        <div>
+          <h2 id="usage-title">用量</h2>
+          <p class="muted">租户 Token 用量统计</p>
+        </div>
+        <button class="icon-btn" id="usage-close" aria-label="关闭">✕</button>
+      </header>
+      <div class="usage-totals" id="usage-totals"></div>
+      <div class="members" id="usage-list"></div>
+    </div>
+  </div>
+
+  <div class="modal" id="audit-modal" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="audit-title">
+      <header class="modal-head">
+        <div>
+          <h2 id="audit-title">审计日志</h2>
+          <p class="muted">最近 100 条控制面操作记录</p>
+        </div>
+        <button class="icon-btn" id="audit-close" aria-label="关闭">✕</button>
+      </header>
+      <div class="members" id="audit-list"></div>
     </div>
   </div>
 

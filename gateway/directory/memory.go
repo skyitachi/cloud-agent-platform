@@ -457,3 +457,54 @@ func (m *Memory) TouchUserAPIKey(_ context.Context, keyID string) error {
 	m.apiKeys[keyID] = k
 	return nil
 }
+
+func (m *Memory) GetAgent(_ context.Context, tenantID, agentID string) (contracts.Agent, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	a, ok := m.agents[agentID]
+	if !ok || a.TenantID != tenantID {
+		return contracts.Agent{}, store.ErrNotFound
+	}
+	return a, nil
+}
+
+func (m *Memory) CreateAgent(_ context.Context, a contracts.Agent) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.agents[a.ID]; ok {
+		return store.ErrConflict
+	}
+	now := time.Now().UTC()
+	if a.CreatedAt.IsZero() {
+		a.CreatedAt = now
+	}
+	if a.UpdatedAt.IsZero() {
+		a.UpdatedAt = a.CreatedAt
+	}
+	m.agents[a.ID] = a
+	return nil
+}
+
+func (m *Memory) UpdateAgent(_ context.Context, a contracts.Agent) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	existing, ok := m.agents[a.ID]
+	if !ok || existing.TenantID != a.TenantID {
+		return store.ErrNotFound
+	}
+	a.CreatedAt = existing.CreatedAt
+	a.UpdatedAt = time.Now().UTC()
+	m.agents[a.ID] = a
+	return nil
+}
+
+func (m *Memory) DeleteAgent(_ context.Context, tenantID, agentID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	a, ok := m.agents[agentID]
+	if !ok || a.TenantID != tenantID {
+		return store.ErrNotFound
+	}
+	delete(m.agents, agentID)
+	return nil
+}
