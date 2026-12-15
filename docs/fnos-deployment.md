@@ -74,7 +74,7 @@ install.sh
 agent-sandbox.yaml
 images/{sandbox,gateway,controller,postgres}.tar
 manifests/{sandbox-template,warmpool,postgres,gateway,gateway-nodeport}.yaml
-manifests/{0001_init,0002_orgs,0004_workspaces,0002_seed,0003_identity_codes,0005_session_members,0006_native_resume,0007_user_api_keys,0008_skills}.sql
+manifests/{0001_init,0002_orgs,0004_workspaces,0002_seed,0003_identity_codes,0005_session_members,0006_native_resume,0007_user_api_keys,0008_skills,0009_usage_audit}.sql
 TAG  K3S_VERSION  AGENT_SANDBOX_VERSION
 ```
 

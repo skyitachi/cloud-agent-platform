@@ -81,6 +81,7 @@ func (a *API) createMyKey(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "create key: "+err.Error())
 		return
 	}
+	a.audit(r, p, "key.create", key.ID, map[string]any{"user_id": p.UserID, "name": key.Name, "self": true})
 	writeJSON(w, http.StatusCreated, map[string]any{"api_key": raw, "key": key})
 }
 
@@ -103,6 +104,7 @@ func (a *API) revokeMyKey(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "revoke key: "+err.Error())
 		return
 	}
+	a.audit(r, p, "key.revoke", keyID, nil)
 	writeJSON(w, http.StatusOK, map[string]any{"status": "revoked", "key_id": keyID})
 }
 
@@ -144,5 +146,6 @@ func (a *API) createMemberKey(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "create key: "+err.Error())
 		return
 	}
+	a.audit(r, p, "key.create", key.ID, map[string]any{"user_id": userID, "name": key.Name})
 	writeJSON(w, http.StatusCreated, map[string]any{"api_key": raw, "key": key})
 }

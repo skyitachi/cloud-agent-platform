@@ -4,9 +4,11 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"path"
@@ -130,6 +132,7 @@ func (a *API) createWorkspace(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "create workspace: "+err.Error())
 		return
 	}
+	a.audit(r, p, "workspace.create", ws.ID, map[string]any{"name": name, "slug": slug})
 	writeJSON(w, http.StatusCreated, map[string]any{"workspace": ws})
 }
 
@@ -161,6 +164,7 @@ func (a *API) updateWorkspace(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		ws.Name = name
+		a.audit(r, p, "workspace.update", ws.ID, map[string]any{"name": name})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"workspace": ws})
 }
@@ -182,6 +186,7 @@ func (a *API) deleteWorkspace(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "delete workspace: "+err.Error())
 		return
 	}
+	a.audit(r, p, "workspace.delete", ws.ID, nil)
 	writeJSON(w, http.StatusOK, map[string]any{"status": "deleted", "workspace_id": ws.ID})
 }
 
@@ -423,17 +428,94 @@ func (a *API) uploadWorkspaceFile(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "commit workspace version: "+err.Error())
 		return
 	}
+	a.audit(r, p, "workspace.upload", ws.ID, map[string]any{"path": rel, "size": len(data)})
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"entry": entry, "version": nextVersion, "size_bytes": sizeBytes,
 	})
 }
 
+func (a *API) forkWorkspaceRecord(ctx context.Context, p auth.Principal, src contracts.Workspace, name, slug string) (contracts.Workspace, int, error) {
+	if a.Workspaces == nil {
+		return contracts.Workspace{}, http.StatusServiceUnavailable, errors.New("workspace store unavailable")
+	}
+	id := "ws_" + store.NewID()[:16]
+	if slug == "" {
+		slug = "ws-" + strings.TrimPrefix(id, "ws_")[:8]
+	}
+	if !slugRe.MatchString(slug) {
+		return contracts.Workspace{}, http.StatusBadRequest, errors.New("slug must match [a-z0-9][a-z0-9-]{0,62}")
+	}
+	now := a.now()
+	quota := src.QuotaBytes
+	if quota <= 0 {
+		quota = 2 << 30
+	}
+	dst := contracts.Workspace{
+		ID: id, TenantID: p.TenantID, OwnerID: p.UserID, Name: name, Slug: slug,
+		Status: "active", QuotaBytes: quota, CreatedAt: now, UpdatedAt: now,
+	}
+	if err := a.Store.CreateWorkspace(ctx, dst); err != nil {
+		if errors.Is(err, store.ErrConflict) {
+			return contracts.Workspace{}, http.StatusConflict, errors.New("workspace slug already exists")
+		}
+		return contracts.Workspace{}, http.StatusInternalServerError, fmt.Errorf("create forked workspace: %w", err)
+	}
+	if src.CurrentVersion > 0 {
+		wsWithSnap := src
+		// workspaceManifest looks up the source workspace by tenant/id.
+		manifest, err := a.manifestForWorkspace(ctx, wsWithSnap)
+		if err != nil {
+			return contracts.Workspace{}, http.StatusInternalServerError, fmt.Errorf("load source manifest: %w", err)
+		}
+		var sizeBytes int64
+		fileCount := 0
+		for _, e := range manifest.Entries {
+			if e.Type == "file" {
+				sizeBytes += e.Size
+				fileCount++
+			}
+		}
+		manifest.Version = 1
+		manifest.WorkspaceID = id
+		manifest.UpdatedAt = now
+		uri, err := a.Workspaces.PutManifest(ctx, p.TenantID, id, 1, manifest)
+		if err != nil {
+			return contracts.Workspace{}, http.StatusInternalServerError, fmt.Errorf("copy manifest: %w", err)
+		}
+		if err := a.Store.CommitWorkspaceVersion(ctx, contracts.WorkspaceVersionCommit{
+			TenantID: p.TenantID, WorkspaceID: id, ExpectedVersion: 0,
+			ManifestURI: uri, SizeBytes: sizeBytes, FileCount: fileCount,
+		}); err != nil {
+			return contracts.Workspace{}, http.StatusInternalServerError, fmt.Errorf("commit forked workspace: %w", err)
+		}
+	}
+	if ws, err := a.Store.GetWorkspace(ctx, p.TenantID, id); err == nil {
+		dst = ws
+	}
+	return dst, http.StatusCreated, nil
+}
+
+func (a *API) manifestForWorkspace(ctx context.Context, ws contracts.Workspace) (workspace.Manifest, error) {
+	if ws.CurrentSnapshotID == "" {
+		return workspace.Manifest{WorkspaceID: ws.ID, Version: 0, Entries: []workspace.Entry{}}, nil
+	}
+	snap, err := a.Store.GetWorkspaceSnapshot(ctx, ws.TenantID, ws.CurrentSnapshotID)
+	if err != nil {
+		return workspace.Manifest{}, err
+	}
+	m, err := a.Workspaces.GetManifest(ctx, snap.ManifestURI)
+	if err != nil {
+		return workspace.Manifest{}, err
+	}
+	if m.Entries == nil {
+		m.Entries = []workspace.Entry{}
+	}
+	return m, nil
+}
+
 func (a *API) forkWorkspace(w http.ResponseWriter, r *http.Request) {
 	p, src, ok := a.workspaceAccess(w, r, true)
 	if !ok {
-		return
-	}
-	if !a.requireWorkspaces(w) {
 		return
 	}
 	var req workspaceRequest
@@ -445,66 +527,14 @@ func (a *API) forkWorkspace(w http.ResponseWriter, r *http.Request) {
 	if name == "" {
 		name = src.Name + " copy"
 	}
-	id := "ws_" + store.NewID()[:16]
 	slug := strings.ToLower(strings.TrimSpace(req.Slug))
-	if slug == "" {
-		slug = "ws-" + strings.TrimPrefix(id, "ws_")[:8]
-	}
-	if !slugRe.MatchString(slug) {
-		writeErr(w, http.StatusBadRequest, "slug must match [a-z0-9][a-z0-9-]{0,62}")
+	forked, status, err := a.forkWorkspaceRecord(r.Context(), p, src, name, slug)
+	if err != nil {
+		writeErr(w, status, err.Error())
 		return
 	}
-	now := a.now()
-	quota := src.QuotaBytes
-	if quota <= 0 {
-		quota = 2 << 30
-	}
-	dst := contracts.Workspace{
-		ID: id, TenantID: p.TenantID, OwnerID: p.UserID, Name: name, Slug: slug,
-		Status: "active", QuotaBytes: quota, CreatedAt: now, UpdatedAt: now,
-	}
-	if err := a.Store.CreateWorkspace(r.Context(), dst); err != nil {
-		if errors.Is(err, store.ErrConflict) {
-			writeErr(w, http.StatusConflict, "workspace slug already exists")
-			return
-		}
-		writeErr(w, http.StatusInternalServerError, "create forked workspace: "+err.Error())
-		return
-	}
-	if src.CurrentVersion > 0 {
-		m, err := a.workspaceManifest(r, src)
-		if err != nil {
-			writeErr(w, http.StatusInternalServerError, "load source manifest: "+err.Error())
-			return
-		}
-		var sizeBytes int64
-		fileCount := 0
-		for _, e := range m.Entries {
-			if e.Type == "file" {
-				sizeBytes += e.Size
-				fileCount++
-			}
-		}
-		m.Version = 1
-		m.WorkspaceID = id
-		m.UpdatedAt = now
-		uri, err := a.Workspaces.PutManifest(r.Context(), p.TenantID, id, 1, m)
-		if err != nil {
-			writeErr(w, http.StatusInternalServerError, "copy manifest: "+err.Error())
-			return
-		}
-		if err := a.Store.CommitWorkspaceVersion(r.Context(), contracts.WorkspaceVersionCommit{
-			TenantID: p.TenantID, WorkspaceID: id, ExpectedVersion: 0,
-			ManifestURI: uri, SizeBytes: sizeBytes, FileCount: fileCount,
-		}); err != nil {
-			writeErr(w, http.StatusInternalServerError, "commit forked workspace: "+err.Error())
-			return
-		}
-	}
-	if ws, err := a.Store.GetWorkspace(r.Context(), p.TenantID, id); err == nil {
-		dst = ws
-	}
-	writeJSON(w, http.StatusCreated, map[string]any{"workspace": dst})
+	a.audit(r, p, "workspace.fork", forked.ID, map[string]any{"source_workspace_id": src.ID})
+	writeJSON(w, http.StatusCreated, map[string]any{"workspace": forked})
 }
 
 func (a *API) archiveWorkspace(w http.ResponseWriter, r *http.Request) {

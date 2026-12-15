@@ -26,6 +26,8 @@ type Memory struct {
 	agents          map[string]contracts.Agent
 	skills          map[string]contracts.Skill
 	skillVersions   map[string][]contracts.SkillVersion
+	usage           []contracts.UsageRecord
+	audit           []contracts.AuditEntry
 }
 
 func NewMemory() *Memory {
@@ -416,6 +418,25 @@ func (m *Memory) CommitTurn(_ context.Context, c TurnCommit) error {
 	t.FinishedAt = finished
 	m.turns[tk] = t
 
+	if c.Usage != nil {
+		rec := *c.Usage
+		if rec.ID == "" {
+			rec.ID = "use_" + NewID()[:16]
+		}
+		rec.TenantID = c.TenantID
+		rec.SessionID = c.SessionID
+		rec.TurnID = c.TurnID
+		if rec.AgentID == "" {
+			rec.AgentID = c.AgentID
+		}
+		if rec.Model == "" {
+			rec.Model = c.Model
+		}
+		if rec.CreatedAt.IsZero() {
+			rec.CreatedAt = time.Now().UTC()
+		}
+		m.usage = append(m.usage, rec)
+	}
 	if s, ok := m.sessions[k]; ok {
 		s.UpdatedAt = time.Now().UTC()
 		m.sessions[k] = s
@@ -1031,4 +1052,137 @@ func (m *Memory) DeleteSkill(_ context.Context, tenantID, skillID string) error 
 	delete(m.skills, k)
 	delete(m.skillVersions, k)
 	return nil
+}
+
+func (m *Memory) ForkSession(_ context.Context, in contracts.ForkSessionInput) (contracts.Session, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	srcKey := key(in.TenantID, in.SourceSessionID)
+	src, ok := m.sessions[srcKey]
+	if !ok {
+		return contracts.Session{}, ErrNotFound
+	}
+	now := time.Now().UTC()
+	dst := contracts.Session{
+		ID:          in.NewSessionID,
+		TenantID:    in.TenantID,
+		AgentID:     src.AgentID,
+		OwnerID:     in.OwnerID,
+		WorkspaceID: in.WorkspaceID,
+		Status:      contracts.SessionCreated,
+		Title:       in.NewTitle,
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}
+	dstKey := key(in.TenantID, in.NewSessionID)
+	m.sessions[dstKey] = dst
+
+	turnMap := map[string]string{}
+	for _, t := range m.turns {
+		if t.TenantID != in.TenantID || t.SessionID != in.SourceSessionID {
+			continue
+		}
+		nt := t
+		nt.ID = "turn_" + NewID()[:16]
+		nt.SessionID = in.NewSessionID
+		nt.ClientMsgID = ""
+		turnMap[t.ID] = nt.ID
+		m.turns[key(in.TenantID, nt.ID)] = nt
+	}
+	for _, msg := range m.messages[srcKey] {
+		nm := msg
+		nm.ID = "msg_" + NewID()[:16]
+		nm.SessionID = in.NewSessionID
+		if mapped, ok := turnMap[msg.TurnID]; ok {
+			nm.TurnID = mapped
+		} else {
+			nm.TurnID = ""
+		}
+		nm.Parts = append([]contracts.Part(nil), msg.Parts...)
+		m.messages[dstKey] = append(m.messages[dstKey], nm)
+	}
+	for _, ev := range m.events[srcKey] {
+		ne := ev
+		ne.SessionID = in.NewSessionID
+		if mapped, ok := turnMap[ev.TurnID]; ok {
+			ne.TurnID = mapped
+		} else {
+			ne.TurnID = ""
+		}
+		ne.Data = append([]byte(nil), ev.Data...)
+		m.events[dstKey] = append(m.events[dstKey], ne)
+	}
+	return dst, nil
+}
+
+func (m *Memory) ListUsage(_ context.Context, tenantID, sessionID string, limit int) ([]contracts.UsageRecord, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if limit <= 0 {
+		limit = 100
+	}
+	var out []contracts.UsageRecord
+	for _, r := range m.usage {
+		if r.TenantID != tenantID {
+			continue
+		}
+		if sessionID != "" && r.SessionID != sessionID {
+			continue
+		}
+		out = append(out, r)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) })
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+func (m *Memory) UsageTotals(_ context.Context, tenantID string) (contracts.UsageTotals, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var out contracts.UsageTotals
+	for _, r := range m.usage {
+		if r.TenantID != tenantID {
+			continue
+		}
+		out.Records++
+		out.InputTokens += r.InputTokens
+		out.OutputTokens += r.OutputTokens
+		out.CacheReadTokens += r.CacheReadTokens
+		out.CacheWriteTokens += r.CacheWriteTokens
+	}
+	return out, nil
+}
+
+func (m *Memory) AppendAudit(_ context.Context, e contracts.AuditEntry) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if e.ID == "" {
+		e.ID = "aud_" + NewID()[:16]
+	}
+	if e.CreatedAt.IsZero() {
+		e.CreatedAt = time.Now().UTC()
+	}
+	m.audit = append(m.audit, e)
+	return nil
+}
+
+func (m *Memory) ListAudit(_ context.Context, tenantID string, limit int) ([]contracts.AuditEntry, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if limit <= 0 {
+		limit = 100
+	}
+	var out []contracts.AuditEntry
+	for _, e := range m.audit {
+		if e.TenantID == tenantID {
+			out = append(out, e)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) })
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
 }

@@ -235,6 +235,7 @@ func (a *API) addMember(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "add member: "+err.Error())
 		return
 	}
+	a.audit(r, p, "tenant.member.add", id, map[string]any{"user_id": user.ID, "role": role})
 	writeJSON(w, http.StatusCreated, map[string]any{"user": user, "role": role})
 }
 
@@ -273,6 +274,7 @@ func (a *API) updateMember(w http.ResponseWriter, r *http.Request) {
 		writeMemberError(w, err, "update member")
 		return
 	}
+	a.audit(r, p, "tenant.member.update", id, map[string]any{"user_id": userID, "role": role})
 	writeJSON(w, http.StatusOK, map[string]any{"user_id": userID, "role": role})
 }
 
@@ -304,6 +306,7 @@ func (a *API) removeMember(w http.ResponseWriter, r *http.Request) {
 		writeMemberError(w, err, "remove member")
 		return
 	}
+	a.audit(r, p, "tenant.member.remove", id, map[string]any{"user_id": userID})
 	writeJSON(w, http.StatusOK, map[string]any{"status": "removed", "user_id": userID})
 }
 

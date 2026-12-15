@@ -64,6 +64,8 @@ func (a *API) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/me/keys", a.listMyKeys)
 	mux.HandleFunc("POST /v1/me/keys", a.createMyKey)
 	mux.HandleFunc("DELETE /v1/me/keys/{id}", a.revokeMyKey)
+	mux.HandleFunc("GET /v1/usage", a.usage)
+	mux.HandleFunc("GET /v1/audit", a.listAudit)
 	mux.HandleFunc("POST /v1/tenants/{id}/members/{userId}/keys", a.createMemberKey)
 	mux.HandleFunc("POST /v1/identity/feishu/code", a.createFeishuCode)
 	mux.HandleFunc("GET /v1/workspaces", a.listWorkspaces)
@@ -83,6 +85,7 @@ func (a *API) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/sessions/{id}/turns", a.submitTurn)
 	mux.HandleFunc("GET /v1/sessions/{id}/events", a.events)
 	mux.HandleFunc("POST /v1/sessions/{id}/interrupt", a.interrupt)
+	mux.HandleFunc("POST /v1/sessions/{id}/fork", a.forkSession)
 	mux.HandleFunc("GET /v1/sessions/{id}/members", a.listSessionMembers)
 	mux.HandleFunc("POST /v1/sessions/{id}/members", a.addSessionMember)
 	mux.HandleFunc("DELETE /v1/sessions/{id}/members/{userId}", a.removeSessionMember)
@@ -159,6 +162,7 @@ func (a *API) createSession(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	a.audit(r, p, "session.create", s.ID, map[string]any{"workspace_id": workspaceID, "agent_id": s.AgentID})
 	writeJSON(w, http.StatusCreated, contracts.CreateSessionResponse{SessionID: s.ID, Status: s.Status, WorkspaceID: s.WorkspaceID})
 }
 
@@ -240,6 +244,7 @@ func (a *API) submitTurn(w http.ResponseWriter, r *http.Request) {
 		a.Dispatcher.Dispatch(p.TenantID, id, turnID)
 	}
 
+	a.audit(r, p, "turn.submit", id, map[string]any{"turn_id": turnID})
 	writeJSON(w, http.StatusAccepted, map[string]any{
 		"turn_id": turnID, "status": contracts.TurnQueued, "seq": ev.Seq,
 	})
@@ -351,6 +356,7 @@ func (a *API) interrupt(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = a.Broker.Publish(r.Context(), id, ev)
 
+	a.audit(r, p, "turn.interrupt", id, map[string]any{"turn_id": turn.ID})
 	writeJSON(w, http.StatusAccepted, map[string]any{
 		"turn_id": turn.ID, "status": contracts.TurnCanceled, "seq": ev.Seq,
 	})

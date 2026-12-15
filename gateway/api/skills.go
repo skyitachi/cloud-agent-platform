@@ -83,6 +83,7 @@ func (a *API) createSkill(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "get skill: "+err.Error())
 		return
 	}
+	a.audit(r, p, "skill.create", created.ID, map[string]any{"name": created.Name})
 	writeJSON(w, http.StatusCreated, map[string]any{"skill": created})
 }
 
@@ -156,6 +157,7 @@ func (a *API) updateSkill(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	curVer, _ := a.Store.GetSkillVersion(r.Context(), p.TenantID, updated.ID, updated.CurrentVersion)
+	a.audit(r, p, "skill.update", updated.ID, map[string]any{"version": updated.CurrentVersion})
 	writeJSON(w, http.StatusOK, map[string]any{"skill": updated, "version": curVer})
 }
 
@@ -186,5 +188,6 @@ func (a *API) deleteSkill(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "delete skill: "+err.Error())
 		return
 	}
+	a.audit(r, p, "skill.delete", skill.ID, nil)
 	writeJSON(w, http.StatusOK, map[string]any{"status": "deleted", "skill_id": skill.ID})
 }

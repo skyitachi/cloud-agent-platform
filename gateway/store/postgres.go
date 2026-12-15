@@ -593,6 +593,31 @@ func (p *Postgres) CommitTurn(ctx context.Context, c TurnCommit) error {
 		return ErrNotFound
 	}
 
+	if c.Usage != nil {
+		rec := *c.Usage
+		if rec.ID == "" {
+			rec.ID = "use_" + NewID()[:16]
+		}
+		agentID := rec.AgentID
+		if agentID == "" {
+			agentID = c.AgentID
+		}
+		model := rec.Model
+		if model == "" {
+			model = c.Model
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO usage_ledger
+				(id, tenant_id, session_id, turn_id, agent_id, model,
+				 input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, created_at)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,now())`,
+			rec.ID, c.TenantID, c.SessionID, c.TurnID, textOrNil(agentID), textOrNil(model),
+			rec.InputTokens, rec.OutputTokens, rec.CacheReadTokens, rec.CacheWriteTokens,
+		); err != nil {
+			return err
+		}
+	}
+
 	if _, err := tx.Exec(ctx, `
 		UPDATE sessions SET updated_at=now() WHERE tenant_id=$1 AND id=$2`,
 		c.TenantID, c.SessionID); err != nil {
@@ -1476,4 +1501,260 @@ func (p *Postgres) DeleteSkill(ctx context.Context, tenantID, skillID string) er
 		return ErrNotFound
 	}
 	return nil
+}
+
+func (p *Postgres) ForkSession(ctx context.Context, in contracts.ForkSessionInput) (contracts.Session, error) {
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return contracts.Session{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var agentID string
+	var workspaceID pgtype.Text
+	err = tx.QueryRow(ctx, `
+		SELECT agent_id, workspace_id FROM sessions
+		WHERE tenant_id=$1 AND id=$2 FOR SHARE`,
+		in.TenantID, in.SourceSessionID).Scan(&agentID, &workspaceID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return contracts.Session{}, ErrNotFound
+	}
+	if err != nil {
+		return contracts.Session{}, err
+	}
+	now := time.Now().UTC()
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO sessions (id, tenant_id, agent_id, owner_id, status, title, workspace_id, created_at, updated_at)
+		VALUES ($1,$2,$3,$4,'created',$5,$6,$7,$7)`,
+		in.NewSessionID, in.TenantID, agentID, in.OwnerID, textOrNil(in.NewTitle),
+		textOrNil(in.WorkspaceID), now); err != nil {
+		return contracts.Session{}, err
+	}
+
+	type srcTurn struct {
+		ID         string
+		ActorID    string
+		Status     string
+		ClientMsg  pgtype.Text
+		CreatedAt  time.Time
+		FinishedAt pgtype.Timestamptz
+	}
+	rows, err := tx.Query(ctx, `
+		SELECT id, actor_id, status, client_msg_id, created_at, finished_at
+		FROM turns WHERE tenant_id=$1 AND session_id=$2 ORDER BY created_at`,
+		in.TenantID, in.SourceSessionID)
+	if err != nil {
+		return contracts.Session{}, err
+	}
+	var turns []srcTurn
+	for rows.Next() {
+		var t srcTurn
+		if err := rows.Scan(&t.ID, &t.ActorID, &t.Status, &t.ClientMsg, &t.CreatedAt, &t.FinishedAt); err != nil {
+			rows.Close()
+			return contracts.Session{}, err
+		}
+		turns = append(turns, t)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return contracts.Session{}, err
+	}
+
+	turnMap := map[string]string{}
+	for _, t := range turns {
+		newID := "turn_" + NewID()[:16]
+		turnMap[t.ID] = newID
+		var finished any
+		if t.FinishedAt.Valid {
+			finished = t.FinishedAt.Time
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO turns (id, tenant_id, session_id, actor_id, status, client_msg_id, created_at, finished_at)
+			VALUES ($1,$2,$3,$4,$5,NULL,$6,$7)`,
+			newID, in.TenantID, in.NewSessionID, t.ActorID, t.Status, t.CreatedAt, finished); err != nil {
+			return contracts.Session{}, err
+		}
+	}
+
+	type srcMsg struct {
+		ID        string
+		TurnID    pgtype.Text
+		Role      string
+		Parts     []byte
+		CreatedAt time.Time
+	}
+	rows, err = tx.Query(ctx, `
+		SELECT id, turn_id, role, parts_json, created_at
+		FROM messages WHERE tenant_id=$1 AND session_id=$2 ORDER BY created_at`,
+		in.TenantID, in.SourceSessionID)
+	if err != nil {
+		return contracts.Session{}, err
+	}
+	var msgs []srcMsg
+	for rows.Next() {
+		var m srcMsg
+		if err := rows.Scan(&m.ID, &m.TurnID, &m.Role, &m.Parts, &m.CreatedAt); err != nil {
+			rows.Close()
+			return contracts.Session{}, err
+		}
+		msgs = append(msgs, m)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return contracts.Session{}, err
+	}
+	for _, m := range msgs {
+		turnID := ""
+		if m.TurnID.Valid {
+			if mapped, ok := turnMap[m.TurnID.String]; ok {
+				turnID = mapped
+			}
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO messages (id, tenant_id, session_id, turn_id, role, parts_json, created_at)
+			VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+			"msg_"+NewID()[:16], in.TenantID, in.NewSessionID, textOrNil(turnID),
+			m.Role, m.Parts, m.CreatedAt); err != nil {
+			return contracts.Session{}, err
+		}
+	}
+
+	type srcEvent struct {
+		Seq       int64
+		TurnID    pgtype.Text
+		Kind      string
+		Data      []byte
+		CreatedAt time.Time
+	}
+	rows, err = tx.Query(ctx, `
+		SELECT seq, turn_id, kind, COALESCE(data_json, 'null'::jsonb), created_at
+		FROM events WHERE tenant_id=$1 AND session_id=$2 ORDER BY seq`,
+		in.TenantID, in.SourceSessionID)
+	if err != nil {
+		return contracts.Session{}, err
+	}
+	var events []srcEvent
+	for rows.Next() {
+		var e srcEvent
+		var data pgtype.Text
+		_ = data
+		var dataBytes []byte
+		if err := rows.Scan(&e.Seq, &e.TurnID, &e.Kind, &dataBytes, &e.CreatedAt); err != nil {
+			rows.Close()
+			return contracts.Session{}, err
+		}
+		e.Data = dataBytes
+		events = append(events, e)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return contracts.Session{}, err
+	}
+	for _, e := range events {
+		turnID := ""
+		if e.TurnID.Valid {
+			if mapped, ok := turnMap[e.TurnID.String]; ok {
+				turnID = mapped
+			}
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO events (id, tenant_id, session_id, turn_id, seq, kind, data_json, created_at)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+			NewID(), in.TenantID, in.NewSessionID, textOrNil(turnID), e.Seq, e.Kind,
+			nullJSON(e.Data), e.CreatedAt); err != nil {
+			return contracts.Session{}, err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return contracts.Session{}, err
+	}
+	sess := contracts.Session{
+		ID: in.NewSessionID, TenantID: in.TenantID, AgentID: agentID, OwnerID: in.OwnerID,
+		WorkspaceID: in.WorkspaceID, Status: contracts.SessionCreated, Title: in.NewTitle,
+		CreatedAt: now, UpdatedAt: now,
+	}
+	return sess, nil
+}
+
+func (p *Postgres) ListUsage(ctx context.Context, tenantID, sessionID string, limit int) ([]contracts.UsageRecord, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	query := `SELECT id, tenant_id, session_id, turn_id, agent_id, model,
+	                 input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, created_at
+	          FROM usage_ledger WHERE tenant_id=$1`
+	args := []any{tenantID}
+	if sessionID != "" {
+		query += ` AND session_id=$2`
+		args = append(args, sessionID)
+	}
+	query += ` ORDER BY created_at DESC LIMIT $` + fmt.Sprint(len(args)+1)
+	args = append(args, limit)
+	rows, err := p.pool.Query(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []contracts.UsageRecord
+	for rows.Next() {
+		var r contracts.UsageRecord
+		var sid, tid, agentID, model pgtype.Text
+		if err := rows.Scan(&r.ID, &r.TenantID, &sid, &tid, &agentID, &model,
+			&r.InputTokens, &r.OutputTokens, &r.CacheReadTokens, &r.CacheWriteTokens, &r.CreatedAt); err != nil {
+			return nil, err
+		}
+		r.SessionID = sid.String
+		r.TurnID = tid.String
+		r.AgentID = agentID.String
+		r.Model = model.String
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (p *Postgres) UsageTotals(ctx context.Context, tenantID string) (contracts.UsageTotals, error) {
+	var t contracts.UsageTotals
+	err := p.pool.QueryRow(ctx, `
+		SELECT COUNT(*), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
+		       COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cache_write_tokens),0)
+		FROM usage_ledger WHERE tenant_id=$1`, tenantID,
+	).Scan(&t.Records, &t.InputTokens, &t.OutputTokens, &t.CacheReadTokens, &t.CacheWriteTokens)
+	return t, err
+}
+
+func (p *Postgres) AppendAudit(ctx context.Context, e contracts.AuditEntry) error {
+	if e.ID == "" {
+		e.ID = "aud_" + NewID()[:16]
+	}
+	if e.CreatedAt.IsZero() {
+		e.CreatedAt = time.Now().UTC()
+	}
+	_, err := p.pool.Exec(ctx, `
+		INSERT INTO audit_log (id, tenant_id, actor_id, action, target, detail_json, created_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+		e.ID, e.TenantID, e.ActorID, e.Action, e.Target, nullJSON(json.RawMessage(e.Detail)), e.CreatedAt)
+	return err
+}
+
+func (p *Postgres) ListAudit(ctx context.Context, tenantID string, limit int) ([]contracts.AuditEntry, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	rows, err := p.pool.Query(ctx, `
+		SELECT id, tenant_id, actor_id, action, target, COALESCE(detail_json::text, '{}'), created_at
+		FROM audit_log WHERE tenant_id=$1
+		ORDER BY created_at DESC LIMIT $2`, tenantID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []contracts.AuditEntry
+	for rows.Next() {
+		var e contracts.AuditEntry
+		if err := rows.Scan(&e.ID, &e.TenantID, &e.ActorID, &e.Action, &e.Target, &e.Detail, &e.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
 }

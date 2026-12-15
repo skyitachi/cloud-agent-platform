@@ -100,6 +100,7 @@ echo "==> database init configmap"
   --from-file=0006_native_resume.sql="$MAN/0006_native_resume.sql" \
   --from-file=0007_user_api_keys.sql="$MAN/0007_user_api_keys.sql" \
   --from-file=0008_skills.sql="$MAN/0008_skills.sql" \
+  --from-file=0009_usage_audit.sql="$MAN/0009_usage_audit.sql" \
   --dry-run=client -o yaml | "${KC[@]}" apply -f -
 
 WORK="$(mktemp -d)"
@@ -167,6 +168,8 @@ echo "==> migrations (idempotent; also covers existing databases)"
   psql -U cloud -d cloud_agent -v ON_ERROR_STOP=1 < "$MAN/0007_user_api_keys.sql"
 "${KC[@]}" -n default exec -i deploy/ccs-postgres -- \
   psql -U cloud -d cloud_agent -v ON_ERROR_STOP=1 < "$MAN/0008_skills.sql"
+"${KC[@]}" -n default exec -i deploy/ccs-postgres -- \
+  psql -U cloud -d cloud_agent -v ON_ERROR_STOP=1 < "$MAN/0009_usage_audit.sql"
 "${KC[@]}" -n default exec -i deploy/ccs-postgres -- \
   psql -U cloud -d cloud_agent -v ON_ERROR_STOP=1 < "$MAN/0002_seed.sql"
 

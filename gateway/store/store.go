@@ -83,6 +83,11 @@ type TurnCommit struct {
 	NativeID      string
 	NativeHarness string
 
+	// Usage is recorded atomically with a completed turn.
+	Usage   *contracts.UsageRecord
+	AgentID string
+	Model   string
+
 	// New workspace-entity commit path. When WorkspaceID is set, the
 	// transaction advances workspaces.current_version atomically instead of
 	// the legacy session_versions.workspace_* pointer.
@@ -165,6 +170,13 @@ type Store interface {
 	GetSkillVersion(ctx context.Context, tenantID, skillID string, version int64) (contracts.SkillVersion, error)
 	AddSkillVersion(ctx context.Context, tenantID, skillID, description string, version contracts.SkillVersion) (contracts.Skill, error)
 	DeleteSkill(ctx context.Context, tenantID, skillID string) error
+
+	// Session fork / usage / audit.
+	ForkSession(ctx context.Context, in contracts.ForkSessionInput) (contracts.Session, error)
+	ListUsage(ctx context.Context, tenantID, sessionID string, limit int) ([]contracts.UsageRecord, error)
+	UsageTotals(ctx context.Context, tenantID string) (contracts.UsageTotals, error)
+	AppendAudit(ctx context.Context, e contracts.AuditEntry) error
+	ListAudit(ctx context.Context, tenantID string, limit int) ([]contracts.AuditEntry, error)
 }
 
 func key(tenantID, sessionID string) string { return tenantID + "/" + sessionID }

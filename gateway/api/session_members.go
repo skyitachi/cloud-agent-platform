@@ -123,6 +123,7 @@ func (a *API) addSessionMember(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	a.audit(r, p, "session.member.upsert", sess.ID, map[string]any{"user_id": userID, "role": role})
 	writeJSON(w, http.StatusCreated, map[string]any{"member": member})
 }
 
@@ -148,6 +149,7 @@ func (a *API) removeSessionMember(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "remove session member: "+err.Error())
 		return
 	}
+	a.audit(r, p, "session.member.remove", sess.ID, map[string]any{"user_id": userID})
 	writeJSON(w, http.StatusOK, map[string]any{"status": "removed", "user_id": userID})
 }
 

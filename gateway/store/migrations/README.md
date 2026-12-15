@@ -23,6 +23,7 @@ the P0 minimal set:
 - 0006_native_resume: harness-native session id / resume state
 - 0007_user_api_keys: personal API keys for Web/API login
 - 0008_skills: tenant-scoped skills and immutable skill versions
+- 0009_usage_audit: per-turn usage ledger and control-plane audit log
 
 Later migrations will add:
 

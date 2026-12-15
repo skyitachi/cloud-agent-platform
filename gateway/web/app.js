@@ -615,6 +615,32 @@ async function send() {
   }
 }
 
+async function forkSession() {
+  if (!state.sessionId) {
+    toast("请先选择或创建会话");
+    return;
+  }
+  try {
+    const data = await api(
+      "/api/v1/sessions/" + encodeURIComponent(state.sessionId) + "/fork",
+      { method: "POST", body: "{}" },
+    );
+    if (data.workspace_id && data.workspace_id !== state.workspaceId) {
+      await loadWorkspaces();
+      state.workspaceId = data.workspace_id;
+      localStorage.setItem("ccs_workspace_id", data.workspace_id);
+      renderWorkspaces();
+    }
+    await loadSessions();
+    if (data.session_id) {
+      await selectSession(data.session_id);
+    }
+    toast("已复制会话");
+  } catch (err) {
+    toast("复制会话失败：" + err.message);
+  }
+}
+
 async function selectSession(id, opts = {}) {
   closeSource();
   state.sessionId = id;
@@ -1444,6 +1470,7 @@ function bind() {
   workspaceSelect.addEventListener("change", () => switchWorkspace(workspaceSelect.value));
   $("new-workspace-btn").addEventListener("click", createWorkspace);
   $("workspace-files-btn").addEventListener("click", openWorkspaceModal);
+  $("session-fork-btn").addEventListener("click", forkSession);
   $("session-share-btn").addEventListener("click", openSessionShare);
   $("session-members-close").addEventListener("click", closeSessionShare);
   sessionMembersModal.addEventListener("click", (e) => {

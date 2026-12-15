@@ -282,7 +282,8 @@ acquired:
 		return
 	}
 	if err := m.workspaceCommit(ctx, sb, sess, workspaceID, turnID,
-		outcome.assistantMessageID, outcome.nativeID, harness, expectedWS, expectedCP, lease.FencingToken); err != nil {
+		outcome.assistantMessageID, outcome.nativeID, harness, model, outcome.usage,
+		expectedWS, expectedCP, lease.FencingToken); err != nil {
 		m.fail(tenantID, sessionID, turnID, "snapshot: "+err.Error())
 	}
 }
@@ -542,7 +543,7 @@ func (m *Manager) dehydrateWorkspaceCAS(ctx context.Context, sb *agentsandbox.Sa
 // workspaceCommit dehydrates the workspace to CAS, materializes the session
 // transcript inside the workspace projection, snapshots /agent-home, and
 // advances the workspace + session versions in one PG transaction.
-func (m *Manager) workspaceCommit(ctx context.Context, sb *agentsandbox.Sandbox, sess contracts.Session, workspaceID, turnID, assistantMessageID, nativeID, harness string, expectedWS, expectedCP, fencingToken int64) error {
+func (m *Manager) workspaceCommit(ctx context.Context, sb *agentsandbox.Sandbox, sess contracts.Session, workspaceID, turnID, assistantMessageID, nativeID, harness, model string, usage contracts.Usage, expectedWS, expectedCP, fencingToken int64) error {
 	dehy, err := m.dehydrateWorkspaceCAS(ctx, sb, sess, workspaceID, turnID)
 	if err != nil {
 		return err
@@ -646,6 +647,14 @@ func (m *Manager) workspaceCommit(ctx context.Context, sb *agentsandbox.Sandbox,
 		WorkspaceFencingToken:     fencingToken,
 		NativeID:                  nativeID,
 		NativeHarness:             harness,
+		AgentID:                   sess.AgentID,
+		Model:                     model,
+		Usage: &contracts.UsageRecord{
+			InputTokens:      usage.InputTokens,
+			OutputTokens:     usage.OutputTokens,
+			CacheReadTokens:  usage.CacheReadTokens,
+			CacheWriteTokens: usage.CacheWriteTokens,
+		},
 	})
 }
 
@@ -835,12 +844,14 @@ type turnOutcome struct {
 	text               string
 	assistantMessageID string
 	nativeID           string
+	usage              contracts.Usage
 }
 
 func (m *Manager) consume(ctx context.Context, tenantID, sessionID, turnID, stdout string) turnOutcome {
 	var text strings.Builder
 	terminal := ""
 	outNativeID := ""
+	var outUsage contracts.Usage
 
 	for _, line := range strings.Split(stdout, "\n") {
 		line = strings.TrimSpace(line)
@@ -866,6 +877,7 @@ func (m *Manager) consume(ctx context.Context, tenantID, sessionID, turnID, stdo
 			if d.NativeID != "" {
 				outNativeID = d.NativeID
 			}
+			outUsage = d.Usage
 			if text.Len() == 0 && d.Result != "" {
 				text.WriteString(d.Result)
 			}
@@ -885,7 +897,7 @@ func (m *Manager) consume(ctx context.Context, tenantID, sessionID, turnID, stdo
 	}
 
 	now := time.Now().UTC()
-	out := turnOutcome{terminal: terminal, text: text.String(), nativeID: outNativeID}
+	out := turnOutcome{terminal: terminal, text: text.String(), nativeID: outNativeID, usage: outUsage}
 	switch terminal {
 	case "done":
 		if text.Len() > 0 {
