@@ -54,6 +54,10 @@ for f in controller gateway postgres sandbox; do
 done
 
 echo "==> generating secrets"
+RUSTFS_ACCESS_KEY="${RUSTFS_ACCESS_KEY:-$(existing_secret ccs-rustfs access-key)}"
+[ -n "$RUSTFS_ACCESS_KEY" ] || RUSTFS_ACCESS_KEY="rustfs$(rand 8)"
+RUSTFS_SECRET_KEY="${RUSTFS_SECRET_KEY:-$(existing_secret ccs-rustfs secret-key)}"
+[ -n "$RUSTFS_SECRET_KEY" ] || RUSTFS_SECRET_KEY="$(rand 24)"
 DB_PASSWORD="${DB_PASSWORD:-$(existing_secret ccs-postgres-db password)}"
 [ -n "$DB_PASSWORD" ] || DB_PASSWORD="$(rand 16)"
 CCS_API_KEY="${CCS_API_KEY:-$(existing_secret ccs-gateway-auth api-key)}"
@@ -64,6 +68,8 @@ ANTHROPIC_AUTH_TOKEN="${ANTHROPIC_AUTH_TOKEN:-mock}"
 
 DB_PASSWORD="$DB_PASSWORD" \
 CCS_API_KEY="$CCS_API_KEY" \
+RUSTFS_ACCESS_KEY="$RUSTFS_ACCESS_KEY" \
+RUSTFS_SECRET_KEY="$RUSTFS_SECRET_KEY" \
 CCS_LLM_TOKEN_SECRET="$CCS_LLM_TOKEN_SECRET" \
 ANTHROPIC_AUTH_TOKEN="$ANTHROPIC_AUTH_TOKEN" \
 python3 - <<'PY' | "${KC[@]}" apply -f -
@@ -85,6 +91,11 @@ docs = [
      "type": "Opaque",
      "stringData": {"auth-token": os.environ["ANTHROPIC_AUTH_TOKEN"],
                     "token-secret": os.environ["CCS_LLM_TOKEN_SECRET"]}},
+    {"apiVersion": "v1", "kind": "Secret",
+     "metadata": {"name": "ccs-rustfs", "namespace": "default"},
+     "type": "Opaque",
+     "stringData": {"access-key": os.environ["RUSTFS_ACCESS_KEY"],
+                    "secret-key": os.environ["RUSTFS_SECRET_KEY"]}},
 ]
 print("\n---\n".join(json.dumps(d, indent=2) for d in docs))
 PY
@@ -182,6 +193,10 @@ for _ in $(seq 1 60); do
   sleep 3
 done
 "${KC[@]}" -n default get sandboxwarmpools
+
+echo "==> rustfs"
+"${KC[@]}" apply -f "$MAN/rustfs.yaml" >/dev/null
+"${KC[@]}" -n default rollout status deploy/rustfs --timeout=180s
 
 echo "==> gateway"
 "${KC[@]}" apply -f "$WORK/gateway.yaml" -f "$MAN/gateway-nodeport.yaml" >/dev/null

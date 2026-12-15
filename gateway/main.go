@@ -77,14 +77,15 @@ func main() {
 	workspaceDir := flag.String("workspace-dir", "", "local workspace CAS directory (default: <snapshot-dir>/workspaces)")
 	workspaceBackend := flag.String("workspace-backend", "local", "workspace store backend: local|s3")
 	snapshotBackend := flag.String("snapshot-backend", "local", "snapshot store backend: local|s3")
-	s3Endpoint := flag.String("s3-endpoint", os.Getenv("CCS_S3_ENDPOINT"), "S3/MinIO endpoint host:port or URL")
-	s3Bucket := flag.String("s3-bucket", os.Getenv("CCS_S3_BUCKET"), "S3/MinIO bucket")
+	s3Endpoint := flag.String("s3-endpoint", os.Getenv("CCS_S3_ENDPOINT"), "S3/RustFS endpoint host:port or URL")
+	s3Bucket := flag.String("s3-bucket", os.Getenv("CCS_S3_BUCKET"), "S3/RustFS bucket")
 	s3AccessKey := flag.String("s3-access-key", os.Getenv("CCS_S3_ACCESS_KEY"), "S3 access key")
 	s3SecretKey := flag.String("s3-secret-key", os.Getenv("CCS_S3_SECRET_KEY"), "S3 secret key")
 	s3Region := flag.String("s3-region", os.Getenv("CCS_S3_REGION"), "S3 region")
 	s3Prefix := flag.String("s3-prefix", os.Getenv("CCS_S3_PREFIX"), "S3 key prefix (default ccs)")
 	s3UseSSL := flag.Bool("s3-use-ssl", strings.EqualFold(os.Getenv("CCS_S3_USE_SSL"), "1") || strings.EqualFold(os.Getenv("CCS_S3_USE_SSL"), "true"), "use HTTPS for S3")
 	s3AutoCreate := flag.Bool("s3-auto-create-bucket", false, "create S3 bucket if missing")
+	migrateToS3 := flag.Bool("migrate-storage-to-s3", false, "one-shot migrate local snapshots/workspaces into configured S3, update DB URIs, then exit")
 	workspaceURL := flag.String("workspace-url", "http://ccs-gateway.default.svc:8080", "gateway base URL reachable from sandbox runtime for workspace sync")
 	workspaceGCInterval := flag.Duration("workspace-gc-interval", 10*time.Minute, "workspace snapshot/blob GC interval; 0 disables")
 	workspaceKeepVersions := flag.Int("workspace-keep-versions", 20, "number of recent workspace manifest versions to keep")
@@ -95,6 +96,47 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+
+	if *migrateToS3 {
+		dsn := strings.TrimSpace(os.Getenv("DATABASE_URL"))
+		if dsn == "" {
+			log.Fatal("migrate-storage-to-s3: DATABASE_URL is required")
+		}
+		pg, err := sessionstore.NewPostgres(ctx, dsn)
+		if err != nil {
+			log.Fatalf("migrate-storage-to-s3: database: %v", err)
+		}
+		defer pg.Close()
+		basePrefix := strings.Trim(strings.TrimSpace(*s3Prefix), "/")
+		if basePrefix == "" {
+			basePrefix = "ccs"
+		}
+		snapS3, err := snapshot.NewS3(ctx, snapshot.S3Config{
+			Endpoint: *s3Endpoint, AccessKey: *s3AccessKey, SecretKey: *s3SecretKey,
+			Region: *s3Region, Bucket: *s3Bucket, Prefix: basePrefix + "/snapshots",
+			UseSSL: *s3UseSSL, AutoCreateBucket: *s3AutoCreate,
+		})
+		if err != nil {
+			log.Fatalf("migrate-storage-to-s3: snapshot s3: %v", err)
+		}
+		wsS3, err := workspace.NewS3(ctx, workspace.S3Config{
+			Endpoint: *s3Endpoint, AccessKey: *s3AccessKey, SecretKey: *s3SecretKey,
+			Region: *s3Region, Bucket: *s3Bucket, Prefix: basePrefix + "/workspaces",
+			UseSSL: *s3UseSSL, AutoCreateBucket: *s3AutoCreate,
+		})
+		if err != nil {
+			log.Fatalf("migrate-storage-to-s3: workspace s3: %v", err)
+		}
+		wsDir := *workspaceDir
+		if wsDir == "" {
+			wsDir = filepath.Join(*snapshotDir, "workspaces")
+		}
+		if err := migrateLocalToS3(ctx, pg, *snapshotDir, wsDir, snapS3, wsS3); err != nil {
+			log.Fatalf("migrate-storage-to-s3: %v", err)
+		}
+		log.Print("migrate-storage-to-s3: done")
+		return
+	}
 
 	upstream := strings.TrimSpace(*llmUpstream)
 	if upstream == "" {

@@ -32,6 +32,11 @@ kubectl -n default create secret generic ccs-feishu \
   --from-literal=encrypt-key='<optional>'
 ```
 
+# RustFS S3-compatible object storage credentials (see docs/rustfs.md).
+kubectl -n default create secret generic ccs-rustfs \
+  --from-literal=access-key='<rustfs-access-key>' \
+  --from-literal=secret-key='<rustfs-secret-key>'
+
 `token-secret` must be identical across gateway replicas.
 
 For the local demo, `kubectl -n default create secret ... --dry-run=client -o yaml | kubectl apply -f -`

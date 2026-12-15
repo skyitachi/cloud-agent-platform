@@ -39,28 +39,6 @@ roleRef:
   kind: Role
   name: ccs-gateway
 ---
-apiVersion: v1
-kind: PersistentVolumeClaim
-metadata:
-  name: ccs-gateway-snapshots
-  namespace: default
-spec:
-  accessModes: ["ReadWriteOnce"]
-  resources:
-    requests:
-      storage: 2Gi
----
-apiVersion: v1
-kind: PersistentVolumeClaim
-metadata:
-  name: ccs-gateway-workspaces
-  namespace: default
-spec:
-  accessModes: ["ReadWriteOnce"]
-  resources:
-    requests:
-      storage: 10Gi
----
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -69,10 +47,8 @@ metadata:
   labels:
     app: ccs-gateway
 spec:
-  replicas: 1
-  # Snapshots live on an RWO volume; never run two gateway pods on it at once.
-  strategy:
-    type: Recreate
+  replicas: 2
+  # Storage is external (RustFS/S3), so replicas can be scaled independently.
   selector:
     matchLabels:
       app: ccs-gateway
@@ -130,6 +106,23 @@ spec:
                 secretKeyRef:
                   name: ccs-gateway-db
                   key: url
+            # RustFS (S3-compatible) object storage for workspaces/checkpoints.
+            - name: CCS_S3_ENDPOINT
+              value: "rustfs.default.svc:9000"
+            - name: CCS_S3_BUCKET
+              value: "cloud-agent"
+            - name: CCS_S3_PREFIX
+              value: "ccs"
+            - name: CCS_S3_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: ccs-rustfs
+                  key: access-key
+            - name: CCS_S3_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: ccs-rustfs
+                  key: secret-key
             - name: CCS_API_KEY
               valueFrom:
                 secretKeyRef:
@@ -179,8 +172,9 @@ spec:
             - "-connectivity=in-cluster-service"
             - "-llm-addr=:18080"
             - "-llm-url=http://ccs-gateway.default.svc:18080"
-            - "-snapshot-dir=/snapshots"
-            - "-workspace-dir=/snapshots/workspaces"
+            - "-workspace-backend=s3"
+            - "-snapshot-backend=s3"
+            - "-s3-auto-create-bucket"
             - "-workspace-url=http://ccs-gateway.default.svc:8080"
           ports:
             - containerPort: 8080
@@ -192,24 +186,12 @@ spec:
             httpGet: {path: /healthz, port: 8080}
             initialDelaySeconds: 5
             periodSeconds: 15
-          volumeMounts:
-            - name: snapshots
-              mountPath: /snapshots
-            - name: workspaces
-              mountPath: /snapshots/workspaces
           resources:
             requests:
               cpu: "50m"
               memory: "64Mi"
             limits:
               memory: "512Mi"
-      volumes:
-        - name: snapshots
-          persistentVolumeClaim:
-            claimName: ccs-gateway-snapshots
-        - name: workspaces
-          persistentVolumeClaim:
-            claimName: ccs-gateway-workspaces
 ---
 apiVersion: v1
 kind: Service
