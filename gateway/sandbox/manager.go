@@ -4,6 +4,7 @@
 package sandboxmanager
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -11,7 +12,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
+	"net"
+	"net/http"
+	"net/url"
 	"os"
 	"sort"
 	"strconv"
@@ -60,6 +65,16 @@ type Config struct {
 	// cleanup (optional in tests).
 	Staging *workspace.Staging
 
+	// MaxConcurrent limits concurrent sandbox turns across all tenants.
+	MaxConcurrent int
+	// MaxTenantConcurrent limits concurrent turns per tenant.
+	MaxTenantConcurrent int
+	// TenantDailyTokenLimit fails new turns once a tenant's UTC-day
+	// input+output tokens reach this value; 0 disables the check.
+	TenantDailyTokenLimit int64
+	// LeaseHeartbeat is the interval for renewing workspace leases.
+	LeaseHeartbeat time.Duration
+
 	// Model is sent to the runtime; empty uses the harness default.
 	Model string
 }
@@ -72,6 +87,23 @@ type Manager struct {
 
 	queueMu sync.Mutex
 	queues  map[string]chan struct{}
+
+	turnSem    chan struct{}
+	tenantMu   sync.Mutex
+	tenantSems map[string]chan struct{}
+
+	dispatchMu sync.Mutex
+	dispatched map[string]bool
+
+	runsMu sync.Mutex
+	runs   map[string]*activeRun
+
+	httpClient *http.Client
+}
+
+type activeRun struct {
+	cancel     context.CancelFunc
+	runtimeURL string
 }
 
 // workspaceSem returns a 1-slot semaphore that serializes turns for one
@@ -104,7 +136,24 @@ func New(client *agentsandbox.Client, st store.Store, br broker.Broker, cfg Conf
 	if cfg.LLMTokenTTL <= 0 {
 		cfg.LLMTokenTTL = 15 * time.Minute
 	}
-	return &Manager{client: client, store: st, broker: br, cfg: cfg}
+	m := &Manager{
+		client: client, store: st, broker: br, cfg: cfg,
+		queues:     map[string]chan struct{}{},
+		tenantSems: map[string]chan struct{}{},
+		dispatched: map[string]bool{},
+		runs:       map[string]*activeRun{},
+		httpClient: &http.Client{Transport: &http.Transport{
+			Proxy:                 nil,
+			DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+			MaxIdleConnsPerHost:   4,
+			IdleConnTimeout:       30 * time.Second,
+			ResponseHeaderTimeout: 60 * time.Second,
+		}},
+	}
+	if cfg.MaxConcurrent > 0 {
+		m.turnSem = make(chan struct{}, cfg.MaxConcurrent)
+	}
+	return m
 }
 
 func (m *Manager) cleanupStagedUploads(tenantID, turnID string) {
@@ -129,12 +178,171 @@ func (m *Manager) cleanupStagedUploads(tenantID, turnID string) {
 
 // Dispatch runs a turn asynchronously. The HTTP handler returns 202 first.
 func (m *Manager) Dispatch(tenantID, sessionID, turnID string) {
+	m.dispatchMu.Lock()
+	if m.dispatched[turnID] {
+		m.dispatchMu.Unlock()
+		return
+	}
+	m.dispatched[turnID] = true
+	m.dispatchMu.Unlock()
 	go m.runTurn(tenantID, sessionID, turnID)
+}
+
+func (m *Manager) clearDispatch(turnID string) {
+	m.dispatchMu.Lock()
+	delete(m.dispatched, turnID)
+	m.dispatchMu.Unlock()
+}
+
+// ResumeQueued re-dispatches turns left queued in PostgreSQL (for example
+// after a gateway restart). Already-dispatched turns are skipped.
+func (m *Manager) ResumeQueued(ctx context.Context) error {
+	turns, err := m.store.ListQueuedTurns(ctx, 200)
+	if err != nil {
+		return err
+	}
+	for _, t := range turns {
+		m.Dispatch(t.TenantID, t.SessionID, t.ID)
+	}
+	return nil
+}
+
+// Interrupt asks the sandbox runtime to abort the active turn and cancels the
+// gateway-side streaming context. Queued turns are handled by their runTurn
+// loop observing the DB status.
+func (m *Manager) Interrupt(_ context.Context, tenantID, sessionID, turnID string) error {
+	m.runsMu.Lock()
+	run := m.runs[turnID]
+	var runtimeURL string
+	if run != nil {
+		runtimeURL = run.runtimeURL
+	}
+	m.runsMu.Unlock()
+	if run == nil {
+		return nil
+	}
+	if runtimeURL != "" {
+		ictx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		req, err := http.NewRequestWithContext(ictx, http.MethodPost,
+			runtimeURL+"/v1/turns/"+url.PathEscape(turnID)+"/interrupt", nil)
+		if err == nil {
+			resp, err := m.httpClient.Do(req)
+			if err == nil {
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1024))
+				_ = resp.Body.Close()
+			} else {
+				log.Printf("[sandbox] turn %s runtime interrupt: %v", turnID, err)
+			}
+		}
+		cancel()
+	}
+	run.cancel()
+	return nil
+}
+
+func (m *Manager) setRun(turnID string, run *activeRun) {
+	m.runsMu.Lock()
+	m.runs[turnID] = run
+	m.runsMu.Unlock()
+}
+
+func (m *Manager) clearRun(turnID string, run *activeRun) {
+	m.runsMu.Lock()
+	if m.runs[turnID] == run {
+		delete(m.runs, turnID)
+	}
+	m.runsMu.Unlock()
+}
+
+func (m *Manager) setRuntimeURL(turnID, runtimeURL string) {
+	m.runsMu.Lock()
+	if run := m.runs[turnID]; run != nil {
+		run.runtimeURL = runtimeURL
+	}
+	m.runsMu.Unlock()
+}
+
+func (m *Manager) tenantSem(tenantID string) chan struct{} {
+	if m.cfg.MaxTenantConcurrent <= 0 {
+		return nil
+	}
+	m.tenantMu.Lock()
+	defer m.tenantMu.Unlock()
+	if m.tenantSems == nil {
+		m.tenantSems = map[string]chan struct{}{}
+	}
+	ch, ok := m.tenantSems[tenantID]
+	if !ok {
+		ch = make(chan struct{}, m.cfg.MaxTenantConcurrent)
+		m.tenantSems[tenantID] = ch
+	}
+	return ch
+}
+
+func (m *Manager) turnCanceled(ctx context.Context, tenantID, turnID string) bool {
+	cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	t, err := m.store.GetTurn(cctx, tenantID, turnID)
+	return err == nil && (t.Status == contracts.TurnCanceled || t.Status == contracts.TurnFailed || t.Status == contracts.TurnDone)
+}
+
+func (m *Manager) acquireSlot(ctx context.Context, ch chan struct{}, tenantID, sessionID, turnID, label string) bool {
+	if ch == nil {
+		return true
+	}
+	for {
+		select {
+		case ch <- struct{}{}:
+			return true
+		case <-time.After(500 * time.Millisecond):
+			if m.turnCanceled(ctx, tenantID, turnID) {
+				return false
+			}
+		case <-ctx.Done():
+			if m.turnCanceled(context.Background(), tenantID, turnID) {
+				return false
+			}
+			m.fail(tenantID, sessionID, turnID, "timed out waiting for "+label)
+			return false
+		}
+	}
+}
+
+func (m *Manager) heartbeatLease(ctx context.Context, workspaceID string, fencingToken int64, ttl, interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			err := m.store.RenewWorkspaceLease(rctx, workspaceID, fencingToken, time.Now().UTC().Add(ttl))
+			cancel()
+			if err != nil {
+				log.Printf("[workspace] renew lease %s: %v", workspaceID, err)
+			}
+		}
+	}
+}
+
+func runtimeBaseURL(sb *agentsandbox.Sandbox) string {
+	fqdn := strings.TrimSpace(sb.ServiceFQDN())
+	if fqdn == "" {
+		return ""
+	}
+	return "http://" + strings.TrimRight(fqdn, "/") + ":8888"
 }
 
 func (m *Manager) runTurn(tenantID, sessionID, turnID string) {
 	ctx, cancel := context.WithTimeout(context.Background(), m.cfg.TurnTimeout)
-	defer cancel()
+	run := &activeRun{cancel: cancel}
+	m.setRun(turnID, run)
+	defer func() {
+		m.clearRun(turnID, run)
+		m.clearDispatch(turnID)
+		cancel()
+	}()
 	defer m.cleanupStagedUploads(tenantID, turnID)
 
 	if _, err := m.store.GetTurn(ctx, tenantID, turnID); err != nil {
@@ -160,33 +368,37 @@ func (m *Manager) runTurn(tenantID, sessionID, turnID string) {
 		}
 	}
 
-	// FIFO-ish in-process queue per workspace: a turn stays queued until the
-	// previous turn on this workspace has committed and released its lease.
+	// Serialize per workspace in-process, then apply global and per-tenant
+	// concurrency limits before acquiring a database lease/sandbox.
 	sem := m.workspaceSem(workspaceID)
-	for {
-		select {
-		case sem <- struct{}{}:
-			goto acquired
-		case <-time.After(500 * time.Millisecond):
-			if t, err := m.store.GetTurn(ctx, tenantID, turnID); err == nil {
-				if t.Status == contracts.TurnCanceled || t.Status == contracts.TurnFailed || t.Status == contracts.TurnDone {
-					return
-				}
-			}
-		case <-ctx.Done():
-			cctx, ccancel := context.WithTimeout(context.Background(), 3*time.Second)
-			t, err := m.store.GetTurn(cctx, tenantID, turnID)
-			ccancel()
-			if err == nil && (t.Status == contracts.TurnCanceled || t.Status == contracts.TurnFailed || t.Status == contracts.TurnDone) {
-				return
-			}
-			m.fail(tenantID, sessionID, turnID, "timed out waiting for workspace queue")
+	if !m.acquireSlot(ctx, sem, tenantID, sessionID, turnID, "workspace queue") {
+		return
+	}
+	defer func() { <-sem }()
+	if !m.acquireSlot(ctx, m.turnSem, tenantID, sessionID, turnID, "global concurrency limit") {
+		return
+	}
+	if m.turnSem != nil {
+		defer func() { <-m.turnSem }()
+	}
+	tenantSem := m.tenantSem(tenantID)
+	if !m.acquireSlot(ctx, tenantSem, tenantID, sessionID, turnID, "tenant concurrency limit") {
+		return
+	}
+	if tenantSem != nil {
+		defer func() { <-tenantSem }()
+	}
+	if m.cfg.TenantDailyTokenLimit > 0 {
+		now := time.Now().UTC()
+		dayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+		if totals, err := m.store.UsageTotalsSince(ctx, tenantID, dayStart); err == nil &&
+			totals.InputTokens+totals.OutputTokens >= m.cfg.TenantDailyTokenLimit {
+			m.fail(tenantID, sessionID, turnID, "tenant daily token budget exceeded")
 			return
 		}
 	}
-acquired:
-	defer func() { <-sem }()
 
+	leaseTTL := m.cfg.TurnTimeout + 2*time.Minute
 	var lease contracts.WorkspaceLease
 	for {
 		if t, err := m.store.GetTurn(ctx, tenantID, turnID); err == nil {
@@ -200,7 +412,7 @@ acquired:
 			HolderID:    m.cfg.HolderID,
 			SessionID:   sessionID,
 			TurnID:      turnID,
-			ExpiresAt:   time.Now().UTC().Add(m.cfg.TurnTimeout + 2*time.Minute),
+			ExpiresAt:   time.Now().UTC().Add(leaseTTL),
 		})
 		if err == nil {
 			lease = l
@@ -221,7 +433,20 @@ acquired:
 		m.fail(tenantID, sessionID, turnID, "acquire workspace lease: "+err.Error())
 		return
 	}
+	heartbeatInterval := m.cfg.LeaseHeartbeat
+	if heartbeatInterval <= 0 {
+		heartbeatInterval = 30 * time.Second
+	}
+	if maxInterval := leaseTTL / 3; maxInterval > 0 && heartbeatInterval > maxInterval {
+		heartbeatInterval = maxInterval
+	}
+	if heartbeatInterval < time.Second {
+		heartbeatInterval = time.Second
+	}
+	leaseCtx, stopHeartbeat := context.WithCancel(context.Background())
+	go m.heartbeatLease(leaseCtx, workspaceID, lease.FencingToken, leaseTTL, heartbeatInterval)
 	defer func() {
+		stopHeartbeat()
 		rctx, rcancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer rcancel()
 		_ = m.store.ReleaseWorkspaceLease(rctx, workspaceID, lease.FencingToken)
@@ -252,6 +477,10 @@ acquired:
 		return
 	}
 	defer m.release(sb)
+	runtimeURL := runtimeBaseURL(sb)
+	if runtimeURL != "" {
+		m.setRuntimeURL(turnID, runtimeURL)
+	}
 	log.Printf("[sandbox] turn %s claimed sandbox=%s pod=%s workspace=%s", turnID, sb.SandboxName(), sb.PodName(), workspaceID)
 
 	// Claiming comes after restore in the legacy flow because restore needed a
@@ -271,27 +500,40 @@ acquired:
 		m.fail(tenantID, sessionID, turnID, "marshal turn request: "+err.Error())
 		return
 	}
-	if err := sb.Write(ctx, ".ccs-turn.json", raw, agentsandbox.WithTimeout(30*time.Second)); err != nil {
-		m.fail(tenantID, sessionID, turnID, "write turn request: "+err.Error())
+
+	var outcome turnOutcome
+	if runtimeURL != "" {
+		outcome, err = m.streamTurn(ctx, runtimeURL, raw, tenantID, sessionID, turnID)
+	} else {
+		// Fallback for non-service connectivity (local port-forward): write
+		// the request file and run curl inside the Pod.
+		if err := sb.Write(ctx, ".ccs-turn.json", raw, agentsandbox.WithTimeout(30*time.Second)); err != nil {
+			m.fail(tenantID, sessionID, turnID, "write turn request: "+err.Error())
+			return
+		}
+		cmd := `curl -sS -N -X POST http://127.0.0.1:8888/v1/turns -H 'Content-Type: application/json' --data-binary @/workspace/.ccs-turn.json`
+		res, rerr := sb.Run(ctx, cmd, agentsandbox.WithTimeout(m.cfg.TurnTimeout))
+		if rerr != nil {
+			err = fmt.Errorf("run turn: %w", rerr)
+		} else if res.ExitCode != 0 {
+			err = fmt.Errorf("runtime exit %d: %s", res.ExitCode, truncate(res.Stderr, 500))
+		} else {
+			outcome = m.consume(ctx, tenantID, sessionID, turnID, res.Stdout)
+		}
+	}
+	if ctx.Err() != nil || m.turnCanceled(context.Background(), tenantID, turnID) {
+		log.Printf("[sandbox] turn %s canceled during execution", turnID)
 		return
 	}
-
-	// curl runs inside the Pod, so the data path works with port-forward
-	// connectivity locally and with an in-cluster Service in production.
-	cmd := `curl -sS -N -X POST http://127.0.0.1:8888/v1/turns -H 'Content-Type: application/json' --data-binary @/workspace/.ccs-turn.json`
-	res, err := sb.Run(ctx, cmd, agentsandbox.WithTimeout(m.cfg.TurnTimeout))
 	if err != nil {
 		m.fail(tenantID, sessionID, turnID, "run turn: "+err.Error())
 		return
 	}
-	if res.ExitCode != 0 {
-		m.fail(tenantID, sessionID, turnID,
-			fmt.Sprintf("runtime exit %d: %s", res.ExitCode, truncate(res.Stderr, 500)))
+	if outcome.terminal != "done" {
 		return
 	}
-
-	outcome := m.consume(ctx, tenantID, sessionID, turnID, res.Stdout)
-	if outcome.terminal != "done" {
+	if m.turnCanceled(context.Background(), tenantID, turnID) {
+		log.Printf("[sandbox] turn %s canceled before commit", turnID)
 		return
 	}
 
@@ -400,7 +642,7 @@ func (m *Manager) turnRequest(ctx context.Context, tenantID, sessionID, turnID s
 	}
 	if m.cfg.LLMBaseURL != "" && m.cfg.Issuer != nil {
 		token, err := m.cfg.Issuer.Issue(llmproxy.Claims{
-			TenantID: tenantID, SessionID: sessionID, TurnID: turnID,
+			TenantID: tenantID, SessionID: sessionID, TurnID: turnID, Scope: llmproxy.ScopeLLM,
 		}, m.cfg.LLMTokenTTL)
 		if err != nil {
 			return contracts.TurnRequest{}, fmt.Errorf("issue llm token: %w", err)
@@ -505,7 +747,7 @@ func (m *Manager) syncToken(sess contracts.Session, turnID string) (string, erro
 	}
 	ttl := m.cfg.TurnTimeout + 5*time.Minute
 	return m.cfg.Issuer.Issue(llmproxy.Claims{
-		TenantID: sess.TenantID, SessionID: sess.ID, TurnID: turnID,
+		TenantID: sess.TenantID, SessionID: sess.ID, TurnID: turnID, Scope: llmproxy.ScopeWorkspace,
 	}, ttl)
 }
 
@@ -635,6 +877,11 @@ func (m *Manager) workspaceCommit(ctx context.Context, sb *agentsandbox.Sandbox,
 	}
 
 	nextVersion := expectedWS + 1
+	// Validate lease/fencing/version BEFORE writing the immutable manifest
+	// object, so a stale writer cannot publish an object at the new version.
+	if err := m.store.ValidateWorkspaceWrite(ctx, sess.TenantID, workspaceID, expectedWS, fencingToken); err != nil {
+		return fmt.Errorf("validate workspace write: %w", err)
+	}
 	manifestURI, err := m.cfg.Workspaces.PutManifest(ctx, sess.TenantID, workspaceID, nextVersion, workspace.Manifest{
 		Version: nextVersion, WorkspaceID: workspaceID, Entries: entries, UpdatedAt: time.Now().UTC(),
 	})
@@ -666,7 +913,7 @@ func (m *Manager) workspaceCommit(ctx context.Context, sb *agentsandbox.Sandbox,
 	}
 
 	now := time.Now().UTC()
-	return m.store.CommitTurn(ctx, store.TurnCommit{
+	err = m.store.CommitTurn(ctx, store.TurnCommit{
 		TenantID:                  sess.TenantID,
 		SessionID:                 sess.ID,
 		TurnID:                    turnID,
@@ -692,6 +939,11 @@ func (m *Manager) workspaceCommit(ctx context.Context, sb *agentsandbox.Sandbox,
 			CacheWriteTokens: usage.CacheWriteTokens,
 		},
 	})
+	if err != nil {
+		_ = m.cfg.Workspaces.DeleteManifest(context.Background(), manifestURI)
+		return err
+	}
+	return nil
 }
 
 type transcriptMessage struct {
@@ -883,12 +1135,90 @@ type turnOutcome struct {
 	usage              contracts.Usage
 }
 
-func (m *Manager) consume(ctx context.Context, tenantID, sessionID, turnID, stdout string) turnOutcome {
-	var text strings.Builder
-	terminal := ""
-	outNativeID := ""
-	var outUsage contracts.Usage
+type turnAccumulator struct {
+	text     strings.Builder
+	terminal string
+	nativeID string
+	usage    contracts.Usage
+}
 
+func (acc *turnAccumulator) handle(ev *contracts.Event) {
+	var d eventData
+	if len(ev.Data) > 0 {
+		_ = json.Unmarshal(ev.Data, &d)
+	}
+	switch ev.Kind {
+	case contracts.EventAssistantText:
+		acc.text.WriteString(d.Text)
+	case contracts.EventTurnCompleted:
+		acc.terminal = "done"
+		if d.NativeID != "" {
+			acc.nativeID = d.NativeID
+		}
+		acc.usage = d.Usage
+		if acc.text.Len() == 0 && d.Result != "" {
+			acc.text.WriteString(d.Result)
+		}
+	case contracts.EventTurnFailed:
+		acc.terminal = "failed"
+	case contracts.EventTurnCanceled:
+		acc.terminal = "canceled"
+	}
+}
+
+func (m *Manager) ingestEvent(ctx context.Context, tenantID, sessionID, turnID string, ev contracts.Event, acc *turnAccumulator) {
+	ev.TenantID, ev.SessionID, ev.TurnID = tenantID, sessionID, turnID
+	acc.handle(&ev)
+	stored, err := m.store.AppendSessionEvent(ctx, ev)
+	if err != nil {
+		log.Printf("[sandbox] turn %s append %s: %v", turnID, ev.Kind, err)
+		return
+	}
+	ev.Seq = stored.Seq
+	_ = m.broker.Publish(ctx, sessionID, ev)
+}
+
+func (m *Manager) streamTurn(ctx context.Context, baseURL string, raw []byte, tenantID, sessionID, turnID string) (turnOutcome, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(baseURL, "/")+"/v1/turns", bytes.NewReader(raw))
+	if err != nil {
+		return turnOutcome{}, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/x-ndjson")
+	resp, err := m.httpClient.Do(req)
+	if err != nil {
+		return turnOutcome{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return turnOutcome{}, fmt.Errorf("runtime HTTP %d: %s", resp.StatusCode, truncate(string(body), 300))
+	}
+	acc := &turnAccumulator{}
+	reader := bufio.NewReaderSize(resp.Body, 64*1024)
+	for {
+		line, readErr := reader.ReadBytes('\n')
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) > 0 {
+			var ev contracts.Event
+			if err := json.Unmarshal(trimmed, &ev); err != nil {
+				log.Printf("[sandbox] turn %s: skip non-event line: %s", turnID, truncate(string(trimmed), 200))
+			} else {
+				m.ingestEvent(ctx, tenantID, sessionID, turnID, ev, acc)
+			}
+		}
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
+			return turnOutcome{}, readErr
+		}
+	}
+	return m.finalizeOutcome(ctx, tenantID, sessionID, turnID, acc), nil
+}
+
+func (m *Manager) consume(ctx context.Context, tenantID, sessionID, turnID, stdout string) turnOutcome {
+	acc := &turnAccumulator{}
 	for _, line := range strings.Split(stdout, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" {
@@ -899,44 +1229,22 @@ func (m *Manager) consume(ctx context.Context, tenantID, sessionID, turnID, stdo
 			log.Printf("[sandbox] turn %s: skip non-event line: %s", turnID, truncate(line, 200))
 			continue
 		}
-		ev.TenantID, ev.SessionID, ev.TurnID = tenantID, sessionID, turnID
-
-		var d eventData
-		if len(ev.Data) > 0 {
-			_ = json.Unmarshal(ev.Data, &d)
-		}
-		switch ev.Kind {
-		case contracts.EventAssistantText:
-			text.WriteString(d.Text)
-		case contracts.EventTurnCompleted:
-			terminal = "done"
-			if d.NativeID != "" {
-				outNativeID = d.NativeID
-			}
-			outUsage = d.Usage
-			if text.Len() == 0 && d.Result != "" {
-				text.WriteString(d.Result)
-			}
-		case contracts.EventTurnFailed:
-			terminal = "failed"
-		case contracts.EventTurnCanceled:
-			terminal = "canceled"
-		}
-
-		stored, err := m.store.AppendSessionEvent(ctx, ev)
-		if err != nil {
-			log.Printf("[sandbox] turn %s append %s: %v", turnID, ev.Kind, err)
-			continue
-		}
-		ev.Seq = stored.Seq
-		_ = m.broker.Publish(ctx, sessionID, ev)
+		m.ingestEvent(ctx, tenantID, sessionID, turnID, ev, acc)
 	}
+	return m.finalizeOutcome(ctx, tenantID, sessionID, turnID, acc)
+}
 
+func (m *Manager) finalizeOutcome(ctx context.Context, tenantID, sessionID, turnID string, acc *turnAccumulator) turnOutcome {
 	now := time.Now().UTC()
-	out := turnOutcome{terminal: terminal, text: text.String(), nativeID: outNativeID, usage: outUsage}
-	switch terminal {
+	out := turnOutcome{
+		terminal: acc.terminal,
+		text:     acc.text.String(),
+		nativeID: acc.nativeID,
+		usage:    acc.usage,
+	}
+	switch acc.terminal {
 	case "done":
-		if text.Len() > 0 {
+		if acc.text.Len() > 0 {
 			out.assistantMessageID = "msg_" + store.NewID()[:16]
 			if err := m.store.AppendMessage(ctx, contracts.Message{
 				ID:        out.assistantMessageID,
@@ -944,7 +1252,7 @@ func (m *Manager) consume(ctx context.Context, tenantID, sessionID, turnID, stdo
 				SessionID: sessionID,
 				TurnID:    turnID,
 				Role:      contracts.RoleAssistant,
-				Parts:     []contracts.Part{{Type: contracts.PartText, Text: text.String()}},
+				Parts:     []contracts.Part{{Type: contracts.PartText, Text: acc.text.String()}},
 			}); err != nil {
 				log.Printf("[sandbox] turn %s append assistant message: %v", turnID, err)
 			}
@@ -965,6 +1273,10 @@ func (m *Manager) consume(ctx context.Context, tenantID, sessionID, turnID, stdo
 func (m *Manager) fail(tenantID, sessionID, turnID, msg string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	if t, err := m.store.GetTurn(ctx, tenantID, turnID); err == nil &&
+		(t.Status == contracts.TurnCanceled || t.Status == contracts.TurnDone || t.Status == contracts.TurnFailed) {
+		return
+	}
 
 	data, _ := json.Marshal(map[string]string{"message": msg})
 	ev, err := m.store.AppendSessionEvent(ctx, contracts.Event{

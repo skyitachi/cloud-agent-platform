@@ -94,7 +94,7 @@ func (h *InternalHandler) authorize(w http.ResponseWriter, r *http.Request, work
 		return a, false
 	}
 	claims, err := h.Issuer.Validate(token)
-	if err != nil {
+	if err != nil || claims.Scope != llmproxy.ScopeWorkspace {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return a, false
 	}

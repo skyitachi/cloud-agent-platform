@@ -477,13 +477,17 @@ func (p *Postgres) CommitTurn(ctx context.Context, c TurnCommit) error {
 		}
 		if c.WorkspaceFencingToken != 0 {
 			var leaseToken int64
+			var leaseExpires time.Time
 			err := tx.QueryRow(ctx, `
-				SELECT fencing_token FROM workspace_leases WHERE workspace_id=$1`,
-				c.WorkspaceID).Scan(&leaseToken)
-			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+				SELECT fencing_token, expires_at FROM workspace_leases WHERE workspace_id=$1`,
+				c.WorkspaceID).Scan(&leaseToken, &leaseExpires)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrConflict
+			}
+			if err != nil {
 				return err
 			}
-			if err == nil && leaseToken != c.WorkspaceFencingToken {
+			if leaseToken != c.WorkspaceFencingToken || !leaseExpires.After(time.Now()) {
 				return ErrConflict
 			}
 		}
@@ -1111,12 +1115,18 @@ func (p *Postgres) CommitWorkspaceVersion(ctx context.Context, c contracts.Works
 	}
 	if c.FencingToken != 0 {
 		var leaseToken int64
-		err := tx.QueryRow(ctx, `SELECT fencing_token FROM workspace_leases WHERE workspace_id=$1`,
-			c.WorkspaceID).Scan(&leaseToken)
-		if err == nil && leaseToken != c.FencingToken {
+		var leaseExpires time.Time
+		err := tx.QueryRow(ctx, `
+			SELECT fencing_token, expires_at FROM workspace_leases WHERE workspace_id=$1`,
+			c.WorkspaceID).Scan(&leaseToken, &leaseExpires)
+		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrConflict
-		} else if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		}
+		if err != nil {
 			return err
+		}
+		if leaseToken != c.FencingToken || !leaseExpires.After(time.Now()) {
+			return ErrConflict
 		}
 	}
 	if quota > 0 && c.SizeBytes > quota {
@@ -1227,15 +1237,19 @@ func (p *Postgres) RecoverStaleState(ctx context.Context) (int, error) {
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	tag, err := tx.Exec(ctx, `
-		UPDATE turns SET status='failed', finished_at=now()
-		WHERE status IN ('queued','running')`)
+		UPDATE turns t SET status='failed', finished_at=now()
+		WHERE t.status='running' AND NOT EXISTS (
+			SELECT 1 FROM sessions s
+			JOIN workspace_leases l ON l.workspace_id = s.workspace_id
+			WHERE s.tenant_id = t.tenant_id AND s.id = t.session_id AND l.expires_at > now()
+		)`)
 	if err != nil {
 		return 0, err
 	}
-	if _, err := tx.Exec(ctx, `DELETE FROM workspace_leases`); err != nil {
+	if _, err := tx.Exec(ctx, `DELETE FROM workspace_leases WHERE expires_at < now()`); err != nil {
 		return 0, err
 	}
-	if _, err := tx.Exec(ctx, `DELETE FROM session_leases`); err != nil {
+	if _, err := tx.Exec(ctx, `DELETE FROM session_leases WHERE expires_at < now()`); err != nil {
 		return 0, err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -1907,4 +1921,70 @@ func (p *Postgres) PurgeWorkspace(ctx context.Context, tenantID, workspaceID str
 		return nil, err
 	}
 	return uris, nil
+}
+
+func (p *Postgres) ValidateWorkspaceWrite(ctx context.Context, tenantID, workspaceID string, expectedVersion, fencingToken int64) error {
+	var curVer int64
+	var status string
+	err := p.pool.QueryRow(ctx, `
+		SELECT current_version, status FROM workspaces
+		WHERE tenant_id=$1 AND id=$2`, tenantID, workspaceID).Scan(&curVer, &status)
+	if errors.Is(err, pgx.ErrNoRows) || status == "deleted" {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if curVer != expectedVersion {
+		return ErrConflict
+	}
+	if fencingToken != 0 {
+		var leaseToken int64
+		var expiresAt time.Time
+		err := p.pool.QueryRow(ctx, `
+			SELECT fencing_token, expires_at FROM workspace_leases WHERE workspace_id=$1`,
+			workspaceID).Scan(&leaseToken, &expiresAt)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrConflict
+		}
+		if err != nil {
+			return err
+		}
+		if leaseToken != fencingToken || !expiresAt.After(time.Now()) {
+			return ErrConflict
+		}
+	}
+	return nil
+}
+
+func (p *Postgres) ListQueuedTurns(ctx context.Context, limit int) ([]contracts.Turn, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	rows, err := p.pool.Query(ctx, `
+		SELECT id, tenant_id, session_id, actor_id, status, client_msg_id, created_at, finished_at
+		FROM turns WHERE status='queued' ORDER BY created_at LIMIT $1`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []contracts.Turn
+	for rows.Next() {
+		t, err := scanTurn(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+func (p *Postgres) UsageTotalsSince(ctx context.Context, tenantID string, since time.Time) (contracts.UsageTotals, error) {
+	var t contracts.UsageTotals
+	err := p.pool.QueryRow(ctx, `
+		SELECT COUNT(*), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
+		       COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cache_write_tokens),0)
+		FROM usage_ledger WHERE tenant_id=$1 AND created_at >= $2`, tenantID, since,
+	).Scan(&t.Records, &t.InputTokens, &t.OutputTokens, &t.CacheReadTokens, &t.CacheWriteTokens)
+	return t, err
 }

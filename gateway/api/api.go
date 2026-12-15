@@ -2,6 +2,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -367,6 +368,13 @@ func (a *API) interrupt(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = a.Broker.Publish(r.Context(), id, ev)
+	if it, ok := a.Dispatcher.(interface {
+		Interrupt(ctx context.Context, tenantID, sessionID, turnID string) error
+	}); ok {
+		ictx, icancel := context.WithTimeout(r.Context(), 5*time.Second)
+		_ = it.Interrupt(ictx, p.TenantID, id, turn.ID)
+		icancel()
+	}
 
 	a.audit(r, p, "turn.interrupt", id, map[string]any{"turn_id": turn.ID})
 	writeJSON(w, http.StatusAccepted, map[string]any{

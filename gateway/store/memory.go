@@ -317,7 +317,8 @@ func (m *Memory) CommitTurn(_ context.Context, c TurnCommit) error {
 			return ErrConflict
 		}
 		if c.WorkspaceFencingToken != 0 {
-			if lease, ok := m.workspaceLeases[c.WorkspaceID]; ok && lease.FencingToken != c.WorkspaceFencingToken {
+			lease, ok := m.workspaceLeases[c.WorkspaceID]
+			if !ok || lease.FencingToken != c.WorkspaceFencingToken || !lease.ExpiresAt.After(time.Now()) {
 				return ErrConflict
 			}
 		}
@@ -772,7 +773,8 @@ func (m *Memory) CommitWorkspaceVersion(_ context.Context, c contracts.Workspace
 		return ErrConflict
 	}
 	if c.FencingToken != 0 {
-		if lease, ok := m.workspaceLeases[c.WorkspaceID]; ok && lease.FencingToken != c.FencingToken {
+		lease, ok := m.workspaceLeases[c.WorkspaceID]
+		if !ok || lease.FencingToken != c.FencingToken || !lease.ExpiresAt.After(time.Now()) {
 			return ErrConflict
 		}
 	}
@@ -851,22 +853,39 @@ func (m *Memory) RecoverStaleState(_ context.Context) (int, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := time.Now().UTC()
-	n := 0
+	failed := 0
 	for k, t := range m.turns {
-		if t.Status == contracts.TurnQueued || t.Status == contracts.TurnRunning {
+		if t.Status != contracts.TurnRunning {
+			continue
+		}
+		activeLease := false
+		for _, sess := range m.sessions {
+			if sess.TenantID != t.TenantID || sess.ID != t.SessionID {
+				continue
+			}
+			if lease, ok := m.workspaceLeases[sess.WorkspaceID]; ok && lease.ExpiresAt.After(now) {
+				activeLease = true
+			}
+			break
+		}
+		if !activeLease {
 			t.Status = contracts.TurnFailed
 			t.FinishedAt = &now
 			m.turns[k] = t
-			n++
+			failed++
 		}
 	}
-	for k := range m.workspaceLeases {
-		delete(m.workspaceLeases, k)
+	for k, l := range m.workspaceLeases {
+		if !l.ExpiresAt.After(now) {
+			delete(m.workspaceLeases, k)
+		}
 	}
-	for k := range m.leases {
-		delete(m.leases, k)
+	for k, l := range m.leases {
+		if !l.ExpiresAt.After(now) {
+			delete(m.leases, k)
+		}
 	}
-	return n, nil
+	return failed, nil
 }
 
 func (m *Memory) MarkTurnRunning(_ context.Context, tenantID, turnID string) (bool, error) {
@@ -1288,4 +1307,59 @@ func (m *Memory) PurgeWorkspace(_ context.Context, tenantID, workspaceID string)
 	delete(m.workspaceSnaps, k)
 	delete(m.workspaceLeases, workspaceID)
 	return uris, nil
+}
+
+func (m *Memory) ValidateWorkspaceWrite(_ context.Context, tenantID, workspaceID string, expectedVersion, fencingToken int64) error {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	w, ok := m.workspaces[key(tenantID, workspaceID)]
+	if !ok || w.Status == "deleted" {
+		return ErrNotFound
+	}
+	if w.CurrentVersion != expectedVersion {
+		return ErrConflict
+	}
+	if fencingToken != 0 {
+		lease, ok := m.workspaceLeases[workspaceID]
+		if !ok || lease.FencingToken != fencingToken || !lease.ExpiresAt.After(time.Now()) {
+			return ErrConflict
+		}
+	}
+	return nil
+}
+
+func (m *Memory) ListQueuedTurns(_ context.Context, limit int) ([]contracts.Turn, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if limit <= 0 {
+		limit = 100
+	}
+	var out []contracts.Turn
+	for _, t := range m.turns {
+		if t.Status == contracts.TurnQueued {
+			out = append(out, t)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+func (m *Memory) UsageTotalsSince(_ context.Context, tenantID string, since time.Time) (contracts.UsageTotals, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var out contracts.UsageTotals
+	for _, r := range m.usage {
+		if r.TenantID != tenantID || r.CreatedAt.Before(since) {
+			continue
+		}
+		out.Records++
+		out.InputTokens += r.InputTokens
+		out.OutputTokens += r.OutputTokens
+		out.CacheReadTokens += r.CacheReadTokens
+		out.CacheWriteTokens += r.CacheWriteTokens
+	}
+	return out, nil
 }

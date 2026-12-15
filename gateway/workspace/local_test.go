@@ -161,3 +161,31 @@ func TestLocalRemoveUnreferencedBlobs(t *testing.T) {
 		t.Fatal("orphan blob survived")
 	}
 }
+
+func TestPutManifestUniquePerWrite(t *testing.T) {
+	ctx := context.Background()
+	st, err := NewLocal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := Manifest{Version: 1, Entries: []Entry{{Path: "a.txt", Type: "file", SHA256: shaOf("a")}}}
+	uri1, err := st.PutManifest(ctx, "t1", "ws_1", 1, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.Entries[0].SHA256 = shaOf("b")
+	uri2, err := st.PutManifest(ctx, "t1", "ws_1", 1, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if uri1 == uri2 {
+		t.Fatal("two manifest writes at same version reused the same object path")
+	}
+	got1, err := st.GetManifest(ctx, uri1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got1.Entries[0].SHA256 != shaOf("a") {
+		t.Fatal("first manifest was overwritten by second write")
+	}
+}

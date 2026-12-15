@@ -62,6 +62,9 @@ func main() {
 	flag.StringVar(&cfg.connectivity, "connectivity", "in-cluster-service", "sandbox connectivity: in-cluster-service|port-forward|router-port-forward|in-cluster-pod-ip")
 	flag.StringVar(&cfg.harness, "harness", "claude-agent-sdk", "harness_type sent to the runtime")
 	flag.IntVar(&cfg.maxConcurrent, "max-concurrent", 4, "maximum sandboxes in flight; further jobs queue")
+	maxTenantConcurrent := flag.Int("max-tenant-concurrent", 2, "maximum concurrent turns per tenant")
+	tenantDailyTokenLimit := flag.Int64("tenant-daily-token-limit", 0, "per-tenant daily input+output token budget; 0 disables")
+	staleReapInterval := flag.Duration("stale-reap-interval", 30*time.Second, "interval for reaping expired leases/stale turns and resuming queued turns")
 	flag.DurationVar(&cfg.jobTimeout, "job-timeout", 10*time.Minute, "hard cap for one job")
 	flag.DurationVar(&cfg.jobTTL, "job-ttl", time.Hour, "how long finished jobs stay queryable")
 	llmAddr := flag.String("llm-addr", ":18080", "internal LLM proxy listen address; empty disables")
@@ -153,9 +156,9 @@ func main() {
 		directoryStore = directory.NewMemory()
 	}
 	if n, err := sessionStore.RecoverStaleState(context.Background()); err != nil {
-		log.Printf("recover stale state: %v", err)
+		log.Printf("reap stale state: %v", err)
 	} else if n > 0 {
-		log.Printf("recovered %d interrupted turn(s) from previous gateway process", n)
+		log.Printf("reaped %d stale running turn(s) with expired workspace lease", n)
 	}
 	sessionBroker := sessionbroker.NewMemory()
 	snapshotStore, err := snapshot.NewLocal(*snapshotDir)
@@ -189,21 +192,28 @@ func main() {
 	holderID := hostname + "-" + sessionstore.NewID()[:8]
 	uploadStaging := workspace.NewStaging()
 	manager := sandboxmanager.New(client, sessionStore, sessionBroker, sandboxmanager.Config{
-		Pool:         cfg.pool,
-		Namespace:    cfg.namespace,
-		Harness:      cfg.harness,
-		TurnTimeout:  cfg.jobTimeout,
-		ClaimTTL:     30 * time.Minute,
-		LLMBaseURL:   *llmURL,
-		Issuer:       llmIssuer,
-		LLMTokenTTL:  *llmTokenTTL,
-		Snapshots:    snapshotStore,
-		Workspaces:   workspaceStore,
-		WorkspaceURL: *workspaceURL,
-		HolderID:     holderID,
-		Staging:      uploadStaging,
-		Model:        *model,
+		Pool:                  cfg.pool,
+		Namespace:             cfg.namespace,
+		Harness:               cfg.harness,
+		TurnTimeout:           cfg.jobTimeout,
+		ClaimTTL:              30 * time.Minute,
+		LLMBaseURL:            *llmURL,
+		Issuer:                llmIssuer,
+		LLMTokenTTL:           *llmTokenTTL,
+		Snapshots:             snapshotStore,
+		Workspaces:            workspaceStore,
+		WorkspaceURL:          *workspaceURL,
+		HolderID:              holderID,
+		Staging:               uploadStaging,
+		MaxConcurrent:         cfg.maxConcurrent,
+		MaxTenantConcurrent:   *maxTenantConcurrent,
+		TenantDailyTokenLimit: *tenantDailyTokenLimit,
+		Model:                 *model,
 	})
+
+	if err := manager.ResumeQueued(context.Background()); err != nil {
+		log.Printf("resume queued turns: %v", err)
+	}
 
 	feishuBot := feishu.New(feishu.Config{
 		AppID:             os.Getenv("FEISHU_APP_ID"),
@@ -278,6 +288,24 @@ func main() {
 	}
 
 	go storeReaper(api.store)
+	if *staleReapInterval > 0 {
+		go func() {
+			ticker := time.NewTicker(*staleReapInterval)
+			defer ticker.Stop()
+			for range ticker.C {
+				rctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				if n, err := sessionStore.RecoverStaleState(rctx); err != nil {
+					log.Printf("stale reaper: %v", err)
+				} else if n > 0 {
+					log.Printf("stale reaper: failed %d turn(s) with expired workspace lease", n)
+				}
+				if err := manager.ResumeQueued(rctx); err != nil {
+					log.Printf("stale reaper: resume queued: %v", err)
+				}
+				cancel()
+			}
+		}()
+	}
 	if *workspaceGCInterval > 0 {
 		maint := maintenance.Deps{
 			Store: sessionStore, Workspaces: workspaceStore,

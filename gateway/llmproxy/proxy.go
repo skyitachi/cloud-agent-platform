@@ -34,7 +34,7 @@ func NewProxyAuth(issuer *Issuer, upstream, authMode, token string) *Proxy {
 		Upstream:      strings.TrimRight(upstream, "/"),
 		UpstreamToken: token,
 		AuthMode:      authMode,
-		Client: &http.Client{Transport: newUpstreamTransport()},
+		Client:        &http.Client{Transport: newUpstreamTransport()},
 	}
 }
 
@@ -70,7 +70,8 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
-	if _, err := p.Issuer.Validate(token); err != nil {
+	claims, err := p.Issuer.Validate(token)
+	if err != nil || claims.Scope != ScopeLLM {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}

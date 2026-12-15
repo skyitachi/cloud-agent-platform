@@ -19,11 +19,19 @@ var (
 	ErrExpiredToken = errors.New("llmproxy: expired token")
 )
 
-// Claims are bound to one turn.
+// Token scopes prevent an LLM proxy token from being replayed against the
+// workspace sync endpoints (and vice versa).
+const (
+	ScopeLLM       = "llm"
+	ScopeWorkspace = "workspace"
+)
+
+// Claims are bound to one turn and one capability scope.
 type Claims struct {
 	TenantID  string `json:"tenant_id"`
 	SessionID string `json:"session_id"`
 	TurnID    string `json:"turn_id"`
+	Scope     string `json:"scope,omitempty"`
 	ExpiresAt int64  `json:"exp"`
 }
 

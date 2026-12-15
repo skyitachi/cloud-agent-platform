@@ -11,7 +11,7 @@ import (
 
 func TestIssuer(t *testing.T) {
 	issuer := NewIssuer([]byte("test-secret"))
-	token, err := issuer.Issue(Claims{TenantID: "t1", SessionID: "s1", TurnID: "turn1"}, time.Minute)
+	token, err := issuer.Issue(Claims{TenantID: "t1", SessionID: "s1", TurnID: "turn1", Scope: ScopeLLM}, time.Minute)
 	if err != nil {
 		t.Fatalf("Issue: %v", err)
 	}
@@ -27,7 +27,7 @@ func TestIssuer(t *testing.T) {
 		t.Fatalf("tampered token = %v, want ErrInvalidToken", err)
 	}
 
-	expired, err := issuer.Issue(Claims{TenantID: "t1"}, -time.Second)
+	expired, err := issuer.Issue(Claims{TenantID: "t1", Scope: ScopeLLM}, -time.Second)
 	if err != nil {
 		t.Fatalf("Issue expired: %v", err)
 	}
@@ -49,7 +49,7 @@ func TestProxyBearerAuth(t *testing.T) {
 	proxy := httptest.NewServer(NewProxyAuth(issuer, upstream.URL, "bearer", "real-token"))
 	defer proxy.Close()
 
-	token, err := issuer.Issue(Claims{TenantID: "t1", SessionID: "s1", TurnID: "turn1"}, time.Minute)
+	token, err := issuer.Issue(Claims{TenantID: "t1", SessionID: "s1", TurnID: "turn1", Scope: ScopeLLM}, time.Minute)
 	if err != nil {
 		t.Fatalf("Issue: %v", err)
 	}
@@ -83,7 +83,7 @@ func TestProxyInjectsControlPlaneKey(t *testing.T) {
 	proxy := httptest.NewServer(NewProxy(issuer, upstream.URL, "real-key"))
 	defer proxy.Close()
 
-	token, err := issuer.Issue(Claims{TenantID: "t1", SessionID: "s1", TurnID: "turn1"}, time.Minute)
+	token, err := issuer.Issue(Claims{TenantID: "t1", SessionID: "s1", TurnID: "turn1", Scope: ScopeLLM}, time.Minute)
 	if err != nil {
 		t.Fatalf("Issue: %v", err)
 	}
@@ -130,5 +130,22 @@ func TestProxyInjectsControlPlaneKey(t *testing.T) {
 	resp3.Body.Close()
 	if resp3.StatusCode != http.StatusNotFound {
 		t.Fatalf("disallowed path status = %d, want 404", resp3.StatusCode)
+	}
+}
+
+func TestProxyRejectsWorkspaceScopedToken(t *testing.T) {
+	issuer := NewIssuer([]byte("test-secret"))
+	proxy := httptest.NewServer(NewProxy(issuer, "http://127.0.0.1:1", "real-key"))
+	defer proxy.Close()
+	token, _ := issuer.Issue(Claims{TenantID: "t1", SessionID: "s1", TurnID: "turn1", Scope: ScopeWorkspace}, time.Minute)
+	req, _ := http.NewRequest(http.MethodPost, proxy.URL+"/v1/messages", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("workspace token on LLM proxy = %d, want 401", resp.StatusCode)
 	}
 }

@@ -2,6 +2,7 @@ package workspace
 
 import (
 	"context"
+	cryptorand "crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -127,7 +128,12 @@ func (l *Local) manifestPath(tenantID, workspaceID string, version int64) (strin
 	if workspaceID == "" || strings.ContainsAny(workspaceID, `/\`) || workspaceID == "." || workspaceID == ".." {
 		return "", fmt.Errorf("workspace: invalid workspace %q", workspaceID)
 	}
-	return filepath.Join(l.dir, "tenants", tenantID, "workspaces", workspaceID, "manifests", fmt.Sprintf("v%d.json", version)), nil
+	var suffix [6]byte
+	if _, err := cryptorand.Read(suffix[:]); err != nil {
+		return "", err
+	}
+	name := fmt.Sprintf("v%d-%s.json", version, hex.EncodeToString(suffix[:]))
+	return filepath.Join(l.dir, "tenants", tenantID, "workspaces", workspaceID, "manifests", name), nil
 }
 
 func (l *Local) PutManifest(_ context.Context, tenantID, workspaceID string, version int64, m Manifest) (string, error) {

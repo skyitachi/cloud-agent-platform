@@ -42,7 +42,7 @@ func TestInternalHandlerSync(t *testing.T) {
 	}
 
 	issuer := llmproxy.NewIssuer([]byte("secret"))
-	token, err := issuer.Issue(llmproxy.Claims{TenantID: "tenant_1", SessionID: "sess_1", TurnID: "turn_1"}, time.Minute)
+	token, err := issuer.Issue(llmproxy.Claims{TenantID: "tenant_1", SessionID: "sess_1", TurnID: "turn_1", Scope: llmproxy.ScopeWorkspace}, time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -136,7 +136,7 @@ func TestInternalHandlerSync(t *testing.T) {
 	}
 	resp.Body.Close()
 
-	badToken, _ := issuer.Issue(llmproxy.Claims{TenantID: "tenant_1", SessionID: "other", TurnID: "turn_1"}, time.Minute)
+	badToken, _ := issuer.Issue(llmproxy.Claims{TenantID: "tenant_1", SessionID: "other", TurnID: "turn_1", Scope: llmproxy.ScopeWorkspace}, time.Minute)
 	req, _ = http.NewRequest(http.MethodGet, srv.URL+"/internal/workspaces/ws_1/manifest", nil)
 	req.Header.Set("Authorization", "Bearer "+badToken)
 	resp, _ = http.DefaultClient.Do(req)
@@ -173,8 +173,8 @@ func TestCrossWorkspaceBlobIsolation(t *testing.T) {
 		_ = i
 	}
 	issuer := llmproxy.NewIssuer([]byte("secret"))
-	tokA, _ := issuer.Issue(llmproxy.Claims{TenantID: "tenant_1", SessionID: "sess_ws_a", TurnID: "t1"}, time.Minute)
-	tokB, _ := issuer.Issue(llmproxy.Claims{TenantID: "tenant_1", SessionID: "sess_ws_b", TurnID: "t2"}, time.Minute)
+	tokA, _ := issuer.Issue(llmproxy.Claims{TenantID: "tenant_1", SessionID: "sess_ws_a", TurnID: "t1", Scope: llmproxy.ScopeWorkspace}, time.Minute)
+	tokB, _ := issuer.Issue(llmproxy.Claims{TenantID: "tenant_1", SessionID: "sess_ws_b", TurnID: "t2", Scope: llmproxy.ScopeWorkspace}, time.Minute)
 
 	blobData := []byte("workspace-a secret")
 	sum := sha256.Sum256(blobData)
@@ -289,7 +289,7 @@ func TestStagingQuota(t *testing.T) {
 		t.Fatal(err)
 	}
 	issuer := llmproxy.NewIssuer([]byte("secret"))
-	token, _ := issuer.Issue(llmproxy.Claims{TenantID: "tenant_1", SessionID: "sess_q", TurnID: "turn_q"}, time.Minute)
+	token, _ := issuer.Issue(llmproxy.Claims{TenantID: "tenant_1", SessionID: "sess_q", TurnID: "turn_q", Scope: llmproxy.ScopeWorkspace}, time.Minute)
 	staging := NewStaging()
 	h := &InternalHandler{
 		Store: wsStore, State: st, Issuer: issuer,
@@ -324,5 +324,41 @@ func TestStagingQuota(t *testing.T) {
 	// Re-uploading an existing blob (dedup) does not consume more quota.
 	if code := put(bytes.Repeat([]byte("a"), 10)); code != http.StatusCreated {
 		t.Fatalf("dedup upload = %d, want 201", code)
+	}
+}
+
+func TestInternalHandlerRejectsNonWorkspaceScope(t *testing.T) {
+	ctx := context.Background()
+	st := store.NewMemory()
+	wsStore, _ := NewLocal(t.TempDir())
+	now := time.Now().UTC()
+	if err := st.CreateWorkspace(ctx, contracts.Workspace{
+		ID: "ws_s", TenantID: "tenant_1", OwnerID: "user_1", Name: "s", Slug: "s",
+		Status: "active", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateSession(ctx, contracts.Session{
+		ID: "sess_s", TenantID: "tenant_1", AgentID: "agent_1", OwnerID: "user_1",
+		WorkspaceID: "ws_s", Status: contracts.SessionActive, CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	issuer := llmproxy.NewIssuer([]byte("secret"))
+	token, _ := issuer.Issue(llmproxy.Claims{
+		TenantID: "tenant_1", SessionID: "sess_s", TurnID: "t1", Scope: llmproxy.ScopeLLM,
+	}, time.Minute)
+	h := &InternalHandler{Store: wsStore, State: st, Issuer: issuer}
+	srv := httptest.NewServer(h.Handler())
+	defer srv.Close()
+	r, _ := http.NewRequest(http.MethodGet, srv.URL+"/internal/workspaces/ws_s/manifest", nil)
+	r.Header.Set("Authorization", "Bearer "+token)
+	resp, err := http.DefaultClient.Do(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("LLM token on workspace sync = %d, want 401", resp.StatusCode)
 	}
 }

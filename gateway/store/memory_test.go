@@ -156,3 +156,63 @@ func TestMemoryNativeResumeState(t *testing.T) {
 		t.Fatalf("native state = %+v", v)
 	}
 }
+
+func TestMemoryRecoverStaleStatePreservesQueuedAndActive(t *testing.T) {
+	ctx := context.Background()
+	m := NewMemory()
+	now := time.Now().UTC()
+	ws := contracts.Workspace{ID: "ws_1", TenantID: "t1", OwnerID: "u1", Name: "w", Slug: "w", Status: "active"}
+	if err := m.CreateWorkspace(ctx, ws); err != nil {
+		t.Fatal(err)
+	}
+	// Active session with live lease + running turn should be preserved.
+	if err := m.CreateSession(ctx, contracts.Session{ID: "s_1", TenantID: "t1", AgentID: "a1", OwnerID: "u1", WorkspaceID: "ws_1", Status: contracts.SessionActive, CreatedAt: now, UpdatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.AcquireWorkspaceLease(ctx, contracts.WorkspaceLease{WorkspaceID: "ws_1", TenantID: "t1", HolderID: "h", SessionID: "s_1", TurnID: "turn_running", ExpiresAt: now.Add(time.Minute)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.CreateTurn(ctx, contracts.Turn{ID: "turn_running", TenantID: "t1", SessionID: "s_1", ActorID: "u1", Status: contracts.TurnRunning, CreatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.CreateTurn(ctx, contracts.Turn{ID: "turn_queued", TenantID: "t1", SessionID: "s_1", ActorID: "u1", Status: contracts.TurnQueued, CreatedAt: now.Add(time.Second)}); err != nil {
+		t.Fatal(err)
+	}
+	// A running turn on another session with expired lease should be failed.
+	if err := m.CreateSession(ctx, contracts.Session{ID: "s_2", TenantID: "t1", AgentID: "a1", OwnerID: "u1", WorkspaceID: "ws_1", Status: contracts.SessionActive, CreatedAt: now, UpdatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.AcquireWorkspaceLease(ctx, contracts.WorkspaceLease{WorkspaceID: "ws_1", TenantID: "t1", HolderID: "h", SessionID: "s_2", TurnID: "turn_stale", ExpiresAt: now.Add(-time.Minute)}); err == nil {
+		t.Fatal("expected lease conflict while active")
+	}
+	// Use a second workspace with an expired lease for the stale turn.
+	if err := m.CreateWorkspace(ctx, contracts.Workspace{ID: "ws_2", TenantID: "t1", OwnerID: "u1", Name: "w2", Slug: "w2", Status: "active"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.CreateSession(ctx, contracts.Session{ID: "s_3", TenantID: "t1", AgentID: "a1", OwnerID: "u1", WorkspaceID: "ws_2", Status: contracts.SessionActive, CreatedAt: now, UpdatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.AcquireWorkspaceLease(ctx, contracts.WorkspaceLease{WorkspaceID: "ws_2", TenantID: "t1", HolderID: "h", SessionID: "s_3", TurnID: "turn_stale", ExpiresAt: now.Add(-time.Minute)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.CreateTurn(ctx, contracts.Turn{ID: "turn_stale", TenantID: "t1", SessionID: "s_3", ActorID: "u1", Status: contracts.TurnRunning, CreatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	failed, err := m.RecoverStaleState(ctx)
+	if err != nil || failed != 1 {
+		t.Fatalf("RecoverStaleState = %d, %v; want 1", failed, err)
+	}
+	if t1, _ := m.GetTurn(ctx, "t1", "turn_running"); t1.Status != contracts.TurnRunning {
+		t.Fatalf("active running turn changed to %s", t1.Status)
+	}
+	if tq, _ := m.GetTurn(ctx, "t1", "turn_queued"); tq.Status != contracts.TurnQueued {
+		t.Fatalf("queued turn changed to %s", tq.Status)
+	}
+	if ts, _ := m.GetTurn(ctx, "t1", "turn_stale"); ts.Status != contracts.TurnFailed {
+		t.Fatalf("stale turn status = %s", ts.Status)
+	}
+	queued, err := m.ListQueuedTurns(ctx, 10)
+	if err != nil || len(queued) != 1 || queued[0].ID != "turn_queued" {
+		t.Fatalf("ListQueuedTurns = %+v, %v", queued, err)
+	}
+}

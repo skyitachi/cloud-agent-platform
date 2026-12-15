@@ -112,6 +112,7 @@ type Store interface {
 	// false when the turn was already canceled/finished and must not run.
 	MarkTurnRunning(ctx context.Context, tenantID, turnID string) (bool, error)
 	ActiveTurn(ctx context.Context, tenantID, sessionID string) (contracts.Turn, error)
+	ListQueuedTurns(ctx context.Context, limit int) ([]contracts.Turn, error)
 
 	// SubmitTurn atomically creates a queued turn, its user message, and its
 	// first event, assigning the event seq under a per-session lock.
@@ -155,6 +156,9 @@ type Store interface {
 	RenewWorkspaceLease(ctx context.Context, workspaceID string, fencingToken int64, expiresAt time.Time) error
 	ReleaseWorkspaceLease(ctx context.Context, workspaceID string, fencingToken int64) error
 	GetWorkspaceLease(ctx context.Context, workspaceID string) (contracts.WorkspaceLease, error)
+	// ValidateWorkspaceWrite checks expected version and active fencing lease
+	// before writing a manifest object.
+	ValidateWorkspaceWrite(ctx context.Context, tenantID, workspaceID string, expectedVersion, fencingToken int64) error
 
 	// RecoverStaleState clears in-flight turn/lease state left behind by a
 	// previous gateway process (P0 single-replica deployments).
@@ -184,6 +188,7 @@ type Store interface {
 	ForkSession(ctx context.Context, in contracts.ForkSessionInput) (contracts.Session, error)
 	ListUsage(ctx context.Context, tenantID, sessionID string, limit int) ([]contracts.UsageRecord, error)
 	UsageTotals(ctx context.Context, tenantID string) (contracts.UsageTotals, error)
+	UsageTotalsSince(ctx context.Context, tenantID string, since time.Time) (contracts.UsageTotals, error)
 	AppendAudit(ctx context.Context, e contracts.AuditEntry) error
 	ListAudit(ctx context.Context, tenantID string, limit int) ([]contracts.AuditEntry, error)
 }
