@@ -1,0 +1,297 @@
+{
+  "ts": "184016",
+  "assertions": {
+    "1a_boot": {
+      "ok": true,
+      "message": "source QEMU VM booted and /healthz 200 in 1.21s",
+      "detail": null
+    },
+    "1b_cgroup": {
+      "ok": true,
+      "message": "source QEMU PID charged to Holder-slice per-sandbox cgroup",
+      "detail": null
+    },
+    "1c_cgroup_not_agent": {
+      "ok": true,
+      "message": "source QEMU not charged to runtime-agent cgroup",
+      "detail": null
+    },
+    "1d_server_info": {
+      "ok": true,
+      "message": "server.mjs running as PID 1 UID1000 build=fnos-m2c",
+      "detail": null
+    },
+    "1e_uid_dns": {
+      "ok": true,
+      "message": "guest UID1000, kernel 6.12.13, env hook, DNS resolv.conf parsed",
+      "detail": null
+    },
+    "1f_dns": {
+      "ok": true,
+      "message": "guests resolves ccs-gateway.default.svc and api.deepseek.com",
+      "detail": null
+    },
+    "1g_root_hook": {
+      "ok": true,
+      "message": "init root hook applied base rootfs whiteout/opaque mutations",
+      "detail": null
+    },
+    "1h_real_llm": {
+      "ok": true,
+      "message": "real DeepSeek LLM turn completed through gateway proxy in 2.73s text='M3OK'",
+      "detail": null
+    },
+    "2a_mutations": {
+      "ok": true,
+      "message": "UID1000 mutations/markers written",
+      "detail": null
+    },
+    "2b_bg": {
+      "ok": true,
+      "message": "detached background listener running before checkpoint pid=243",
+      "detail": null
+    },
+    "3a_quiesce": {
+      "ok": true,
+      "message": "/v1/runtime/quiesce 200 in 0.009s",
+      "detail": null
+    },
+    "3b_checkpoint": {
+      "ok": true,
+      "message": "QMP exec:zstd checkpoint completed (3.03s), artifacts 135.79 MiB (<350)",
+      "detail": null
+    },
+    "3c_timings": {
+      "ok": true,
+      "message": "checkpoint latency <=4.5s (migrate=3.03s total=3.93s)",
+      "detail": null
+    },
+    "3d_archive_whiteouts": {
+      "ok": true,
+      "message": "rootfs-upper.tar.zst preserves 0:0 whiteouts + trusted.overlay.opaque xattr",
+      "detail": null
+    },
+    "3e_source_stopped": {
+      "ok": true,
+      "message": "source QEMU exited after QMP quit",
+      "detail": null
+    },
+    "4a_restore_launch": {
+      "ok": true,
+      "message": "fresh Holder QEMU launched with -incoming defer pid=2637372",
+      "detail": null
+    },
+    "4b_restore_cgroup": {
+      "ok": true,
+      "message": "restored QEMU PID in fresh Holder-slice cgroup",
+      "detail": null
+    },
+    "4c_restore_health": {
+      "ok": true,
+      "message": "migrate-incoming completed (0.36s) + cont + /healthz 200 (total 1.28s)",
+      "detail": null
+    },
+    "4d_restore_timing": {
+      "ok": true,
+      "message": "restore latency <=3.5s (migrate-in=0.36s total=1.28s)",
+      "detail": null
+    },
+    "5a_server_pid": {
+      "ok": true,
+      "message": "same server.mjs PID after restore",
+      "detail": null
+    },
+    "5b_bg_survived": {
+      "ok": true,
+      "message": "detached background listener survived with same pid/token and incremented counter",
+      "detail": null
+    },
+    "5c_markers_whiteouts": {
+      "ok": true,
+      "message": "restored VM preserved /tmp,/var/tmp,/agent-home,rootfs add/overwrite/delete/opaque, no .wh/.char leaks",
+      "detail": null
+    },
+    "5d_ws_before_hydrate": {
+      "ok": true,
+      "message": "workspace still v1 before CAS hydration",
+      "detail": null
+    },
+    "6_workspace_hydrate": {
+      "ok": true,
+      "message": "external workspace CAS mutation hydrated to fresh /dev/vdc while restored processes stayed alive",
+      "detail": null
+    },
+    "7_snapshot_budget": {
+      "ok": true,
+      "message": "snapshot artifact layout/size budget OK total=135.79 MiB (<350 MiB)",
+      "detail": null
+    },
+    "8a_kata_pod": {
+      "ok": true,
+      "message": "native kata-qemu Pod Running (m3pf-kata-native-184016) cid=0bb0dbff1e943c21",
+      "detail": null
+    },
+    "8c_kata_coherence": {
+      "ok": true,
+      "message": "native Kata host ApplyRootfsDiff coherent (mode=host-virtiofs)",
+      "detail": null
+    },
+    "9a_reconcile_checks": {
+      "ok": true,
+      "message": "reconcile liveness checks: QMP query-status running + /proc cmdline matches",
+      "detail": null
+    },
+    "9b_no_leaks": {
+      "ok": true,
+      "message": "teardown leaves zero leaked QEMU/cgroups/QMP/TAP/workdirs",
+      "detail": null
+    },
+    "10_modules_tun": {
+      "ok": true,
+      "message": "required kernel modules loaded and /dev/net/tun accessible in runtime-agent container",
+      "detail": null
+    }
+  },
+  "measurements": {
+    "backing": {
+      "qemu": "QEMU emulator version 9.1.2 (kata-static)\nCopyright (c) 2003-2024 Fabrice Bellard and the QEMU Project developers",
+      "kernel": "kernel",
+      "initrd_sha256": "7c6379b9eef08255b5fd3f0ffa73de7dcab942aeb89ec8ebb89cd07a5399cc4f",
+      "kernel_sha256": "2023def758f394a3755b40f93176677165b76e5870885f87793234fd0111dd4c",
+      "base_rootfs_ext4_sha256": "c963b005ba9929666208444cf807802528bf727fa38f6385691b4587399a20b1",
+      "dns": [
+        "10.43.0.10"
+      ],
+      "search": [
+        "default.svc.cluster.local",
+        "svc.cluster.local",
+        "cluster.local"
+      ],
+      "ndots": 4
+    },
+    "source_boot_seconds": 1.207,
+    "llm_turn_seconds": 2.731,
+    "llm_turn": {
+      "duration": 2.731,
+      "text": "M3OK",
+      "completed": true,
+      "failed": []
+    },
+    "checkpoint": {
+      "migrate_seconds": 3.034,
+      "fs_capture_seconds": 0.894,
+      "total_seconds": 3.927,
+      "sizes": {
+        "qemu/vm-state.zst": 142264488,
+        "fs/overlay-home.ext4.zst": 117869,
+        "fs/rootfs-upper.tar.zst": 4221,
+        "total_bytes": 142386578,
+        "total_mib": 135.79
+      },
+      "migrate_result": {
+        "status": "completed",
+        "setup-time": 1,
+        "downtime": 24,
+        "total-time": 3030,
+        "ram": {
+          "total": 1074536448,
+          "postcopy-requests": 0,
+          "dirty-sync-count": 3,
+          "multifd-bytes": 0,
+          "pages-per-second": 508720,
+          "downtime-bytes": 424166873,
+          "page-size": 4096,
+          "remaining": 0,
+          "postcopy-bytes": 0,
+          "mbps": 1120.9946490590953,
+          "transferred": 424436599,
+          "dirty-sync-missed-zero-copy": 0,
+          "precopy-bytes": 0,
+          "duplicate": 159333,
+          "dirty-pages-rate": 0,
+          "normal-bytes": 421908480,
+          "normal": 103005
+        }
+      }
+    },
+    "upper_tar_probe": {
+      "listing": "c--------- 0/0             0,0 2026-12-19 18:40 ./usr/share/doc/base-files\ndrwxr-xr-x 0/0               0 2026-12-19 18:40 ./usr/share/base-files/\nc--------- 0/0             0,0 2026-12-19 18:40 ./usr/share/base-files/motd\ndrwxr-xr-x 0/0               0 2026-12-19 18:40 ./usr/share/common-licenses/\n-rw-r--r-- 0/0               7 2026-12-19 18:40 ./usr/share/common-licenses/new.txt\nc--------- 0/0             0,0 2026-12-19 18:40 ./home/node/.bash_logout\n-rw-r--r-- 1000/1000         8 2026-12-19 18:40 ./home/node/m3-added.txt\n-rw-r--r-- 0/0              10 2026-12-19 18:40 ./opt/m3-root-added.txt\n",
+      "opaque": "WHITEOUT ./usr/share/doc/base-files 0 0\nWHITEOUT ./usr/share/base-files/motd 0 0\n./usr/share/common-licenses {'SCHILY.xattr.trusted.overlay.opaque': 'y'}\nWHITEOUT ./home/node/.bash_logout 0 0\n"
+    },
+    "source_upper": "/tmp/m3pf-mnt-src-184016/upper/usr/share/base-files/motd character special file dev=0:0\n/tmp/m3pf-mnt-src-184016/upper/usr/share/doc/base-files character special file dev=0:0\n/tmp/m3pf-mnt-src-184016/upper/home/node/.bash_logout character special file dev=0:0\n/tmp/m3pf-mnt-src-184016/upper/usr/share/common-licenses directory dev=0:0\nopaque b'y'\n",
+    "restore": {
+      "decompress_seconds": 0.739,
+      "migrate_incoming_seconds": 0.359,
+      "total_seconds": 1.277,
+      "migrate_incoming": {
+        "status": "completed"
+      }
+    },
+    "after_restore": {
+      "server_before": {
+        "build": "fnos-m2c",
+        "pid": 1,
+        "uptime_ms": 590,
+        "rss_bytes": 71876608,
+        "active_turn": null,
+        "workspace_dirty": false,
+        "harness_preloaded": false,
+        "quiescing": false
+      },
+      "server_after": {
+        "build": "fnos-m2c",
+        "pid": 1,
+        "uptime_ms": 4416,
+        "rss_bytes": 74919936,
+        "active_turn": null,
+        "workspace_dirty": true,
+        "harness_preloaded": false,
+        "quiescing": false
+      },
+      "bg_before": {
+        "pid": 243,
+        "token": "m3tok-19c51469",
+        "counter": 2,
+        "uptime_ms": 734
+      },
+      "bg_after": {
+        "pid": 243,
+        "token": "m3tok-19c51469",
+        "counter": 3,
+        "uptime_ms": 807
+      }
+    },
+    "kata_coherence": {
+      "auto": {
+        "pod": "m3pf-kata-native-184016",
+        "cid": "0bb0dbff1e943c21e9832cf13ff6310ef5622c15ffcfcc8aa47ead69dba6c026",
+        "rootfs_path": "/proc/2637635/root/0bb0dbff1e943c21e9832cf13ff6310ef5622c15ffcfcc8aa47ead69dba6c026/rootfs",
+        "apply_plan": {
+          "whiteouts": [
+            "usr/share/doc/base-files",
+            "usr/share/base-files/motd",
+            "home/node/.bash_logout"
+          ],
+          "opaque": [
+            "usr/share/common-licenses",
+            "agent-home",
+            "var/tmp/m3-probe-dir"
+          ],
+          "markers": [],
+          "present_count": 25,
+          "entry_count": 25
+        },
+        "guest_view": "ABSENT /usr/share/base-files/motd\nABSENT /usr/share/doc/base-files\nABSENT /usr/share/common-licenses/Apache-2.0\nABSENT /usr/share/common-licenses/Artistic\nABSENT /home/node/.bash_logout\nPRESENT /home/node/m3-added.txt\nPRESENT /opt/m3-root-added.txt\nPRESENT /usr/share/common-licenses/new.txt\nup=1\nwh=\n",
+        "ok": true,
+        "stderr": ""
+      }
+    },
+    "kata_rootfs_apply_mode": "host-virtiofs"
+  },
+  "failures": [],
+  "decision": {
+    "migration_mode": "exec-zstd",
+    "rootfs_apply_mode": "host-virtiofs",
+    "escalation": false
+  }
+}

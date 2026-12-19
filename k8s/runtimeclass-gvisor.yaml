@@ -1,0 +1,19 @@
+# RuntimeClass for gVisor (runsc).
+#
+# The handler name MUST match the runtime name configured in containerd on the
+# gVisor-enabled node(s) (installed by deploy/fnos/install-gvisor.sh).
+# Verify with:
+#   K3S_DATA_DIR=/vol2/rancher/k3s crictl info | jq '.config.containerd.runtimes.runsc'
+#
+# The scheduling block pins workloads that use this RuntimeClass to nodes
+# labeled sandbox.gvisor=true. On single-node fnOS label the node without a
+# taint so system/control-plane pods keep scheduling:
+#   kubectl label node fnos sandbox.gvisor=true
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata:
+  name: gvisor
+handler: runsc
+scheduling:
+  nodeSelector:
+    sandbox.gvisor: "true"

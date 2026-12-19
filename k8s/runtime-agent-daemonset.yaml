@@ -1,0 +1,242 @@
+# Per-node privileged runtime agent (M3): gVisor + Kata/QEMU Holder-Pod memory
+# checkpoint/restore, fixed-IP Holder netns NAT/TAP, direct RustFS/S3 streaming
+# and sparse virtio-blk guest ext4 images. No node-local snapshot cache is
+# mounted (Decision #3).
+# M2 hardening: sandboxes are placed in per-sandbox cgroups under the Holder
+# Pod slice via OCI cgroupsPath (agent mounts host /sys/fs/cgroup), and state
+# metadata is persisted atomically at /run/ccs-work/.state/sandboxes.json on the
+# host ext4 work volume for restart reconciliation.
+# M3: /dev/net/tun for Holder-netns TAP devices, /run/kata-containers shared
+# dir (HostToContainer) for native Kata rootfs fallback, and -kata-* flags.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ccs-runtime-agent
+  namespace: default
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ccs-runtime-agent
+  namespace: default
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ccs-runtime-agent
+  namespace: default
+subjects:
+  - kind: ServiceAccount
+    name: ccs-runtime-agent
+    namespace: default
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ccs-runtime-agent
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: ccs-runtime-agent
+  namespace: default
+  labels:
+    app: ccs-runtime-agent
+spec:
+  selector:
+    matchLabels:
+      app: ccs-runtime-agent
+  updateStrategy:
+    type: RollingUpdate
+  template:
+    metadata:
+      labels:
+        app: ccs-runtime-agent
+    spec:
+      serviceAccountName: ccs-runtime-agent
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      hostPID: true
+      terminationGracePeriodSeconds: 10
+      containers:
+        - name: runtime-agent
+          image: ccs-runtime-agent:latest
+          imagePullPolicy: IfNotPresent
+          args:
+            - "-addr=:9443"
+            - "-namespace=default"
+            - "-work-dir=/run/ccs-work"
+            - "-runsc-root=/run/ccs-runsc"
+            - "-image-rootfs=/run/ccs-runtime/image-rootfs"
+            - "-image-digest-file=/run/ccs-runtime/image-digest"
+            - "-image-build-tag-file=/run/ccs-runtime/image-build-tag"
+            - "-kubelet-pods-dir=/var/lib/kubelet/pods"
+            - "-containerd-task-dir=/run/k3s/containerd/io.containerd.runtime.v2.task"
+            - "-state-file=/run/ccs-work/.state/sandboxes.json"
+            - "-kata-enabled=true"
+            - "-kata-qemu-bin=/opt/kata/bin/qemu-system-x86_64"
+            - "-kata-kernel=/opt/kata/share/kata-containers/vmlinuz.container"
+            - "-kata-initrd=/run/ccs-runtime/kata-initrd.img"
+            - "-kata-base-rootfs=/run/ccs-runtime/image-rootfs.ext4"
+            - "-kata-migration-mode=exec-zstd"
+            - "-kata-shared-dir=/run/kata-containers/shared/sandboxes"
+            - "-kata-qmp-dir=/run/ccs-qemu"
+            - "-kata-default-vcpus=2"
+            - "-kata-default-mem-mb=1024"
+            - "-kata-overlay-disk-mb=2048"
+            - "-kata-workspace-disk-mb=4096"
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: CCS_RUNTIME_AGENT_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: ccs-runtime-agent
+                  key: token
+            - name: CCS_S3_ENDPOINT
+              value: "rustfs.default.svc:9000"
+            - name: CCS_S3_BUCKET
+              value: "cloud-agent"
+            - name: CCS_S3_PREFIX
+              value: "ccs"
+            - name: CCS_S3_USE_SSL
+              value: "false"
+            - name: CCS_S3_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: ccs-rustfs
+                  key: access-key
+            - name: CCS_S3_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: ccs-rustfs
+                  key: secret-key
+          securityContext:
+            privileged: true
+            allowPrivilegeEscalation: true
+            readOnlyRootFilesystem: false
+            runAsUser: 0
+          ports:
+            - name: http
+              containerPort: 9443
+              hostPort: 9443
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 9443
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 9443
+            initialDelaySeconds: 10
+            periodSeconds: 15
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "128Mi"
+            limits:
+              memory: "4Gi"
+          volumeMounts:
+            - name: host-usr-local-bin
+              mountPath: /usr/local/bin
+              readOnly: true
+            - name: host-opt-kata
+              mountPath: /opt/kata
+              readOnly: true
+            - name: dev-kvm
+              mountPath: /dev/kvm
+            - name: dev-net-tun
+              mountPath: /dev/net/tun
+            - name: run-kata-containers
+              mountPath: /run/kata-containers
+              mountPropagation: HostToContainer
+            - name: run-ccs-runsc
+              mountPath: /run/ccs-runsc
+            - name: run-ccs-qemu
+              mountPath: /run/ccs-qemu
+            # Host ext4 backing mounted at the container-visible /run/ccs-work
+            # path because /run on fnOS is a 3.1GiB tmpfs.
+            - name: ccs-work
+              mountPath: /run/ccs-work
+            - name: ccs-runtime
+              mountPath: /run/ccs-runtime
+              readOnly: true
+            - name: run-k3s-containerd
+              mountPath: /run/k3s/containerd
+              mountPropagation: HostToContainer
+            - name: run-containerd
+              mountPath: /run/containerd
+              readOnly: true
+            - name: run-vc-vm
+              mountPath: /run/vc/vm
+            - name: kubelet-pods
+              mountPath: /var/lib/kubelet
+              mountPropagation: HostToContainer
+            - name: cgroup
+              mountPath: /sys/fs/cgroup
+              mountPropagation: HostToContainer
+      volumes:
+        - name: host-usr-local-bin
+          hostPath:
+            path: /usr/local/bin
+            type: Directory
+        - name: host-opt-kata
+          hostPath:
+            path: /opt/kata
+            type: Directory
+        - name: dev-kvm
+          hostPath:
+            path: /dev/kvm
+            type: CharDevice
+        - name: dev-net-tun
+          hostPath:
+            path: /dev/net/tun
+            type: CharDevice
+        - name: run-kata-containers
+          hostPath:
+            path: /run/kata-containers
+            type: DirectoryOrCreate
+        - name: run-ccs-runsc
+          hostPath:
+            path: /run/ccs-runsc
+            type: DirectoryOrCreate
+        - name: run-ccs-qemu
+          hostPath:
+            path: /run/ccs-qemu
+            type: DirectoryOrCreate
+        - name: ccs-work
+          hostPath:
+            path: /var/lib/ccs-runtime/work
+            type: DirectoryOrCreate
+        - name: ccs-runtime
+          hostPath:
+            path: /var/lib/ccs-runtime
+            type: Directory
+        - name: run-k3s-containerd
+          hostPath:
+            path: /run/k3s/containerd
+            type: Directory
+        - name: run-containerd
+          hostPath:
+            path: /run/containerd
+            type: Directory
+        - name: run-vc-vm
+          hostPath:
+            path: /run/vc/vm
+            type: DirectoryOrCreate
+        - name: kubelet-pods
+          hostPath:
+            path: /var/lib/kubelet
+            type: Directory
+        - name: cgroup
+          hostPath:
+            path: /sys/fs/cgroup
+            type: Directory

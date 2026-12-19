@@ -1,0 +1,12 @@
+# Pre-warmed gVisor sandboxes (default production runtime class).
+# Keeps N sandboxes ready; a claim hands one over instantly and the controller
+# tops the pool back up afterwards.
+apiVersion: extensions.agents.x-k8s.io/v1beta1
+kind: SandboxWarmPool
+metadata:
+  name: claude-sandbox-pool-gvisor
+  namespace: default
+spec:
+  replicas: 2
+  sandboxTemplateRef:
+    name: claude-sandbox-template-gvisor

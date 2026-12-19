@@ -327,10 +327,13 @@ func (p *Postgres) CreateSnapshot(ctx context.Context, s Snapshot) error {
 	if s.CreatedAt.IsZero() {
 		s.CreatedAt = time.Now().UTC()
 	}
+	if s.Fidelity == "" {
+		s.Fidelity = contracts.FidelityRootfs
+	}
 	_, err := p.pool.Exec(ctx, `
-		INSERT INTO snapshots (id, tenant_id, session_id, kind, harness_type, version, s3_uri, lease_id, fencing_token, created_at)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
-		s.ID, s.TenantID, s.SessionID, s.Kind, textOrNil(s.HarnessType),
+		INSERT INTO snapshots (id, tenant_id, session_id, actor_id, kind, fidelity, harness_type, version, s3_uri, lease_id, fencing_token, created_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
+		s.ID, s.TenantID, s.SessionID, textOrNil(s.ActorID), s.Kind, s.Fidelity, textOrNil(s.HarnessType),
 		s.Version, s.S3URI, textOrNil(s.LeaseID), s.FencingToken, s.CreatedAt,
 	)
 	return err
@@ -338,17 +341,20 @@ func (p *Postgres) CreateSnapshot(ctx context.Context, s Snapshot) error {
 
 func (p *Postgres) GetSnapshot(ctx context.Context, tenantID, snapshotID string) (Snapshot, error) {
 	var s Snapshot
-	var harnessType, leaseID pgtype.Text
+	var actorID, harnessType, leaseID pgtype.Text
 	err := p.pool.QueryRow(ctx, `
-		SELECT id, tenant_id, session_id, kind, harness_type, version, s3_uri, lease_id, fencing_token, created_at
+		SELECT id, tenant_id, session_id, actor_id, kind, fidelity, harness_type, version, s3_uri, lease_id, fencing_token, created_at
 		FROM snapshots WHERE tenant_id=$1 AND id=$2`, tenantID, snapshotID,
-	).Scan(&s.ID, &s.TenantID, &s.SessionID, &s.Kind, &harnessType, &s.Version,
+	).Scan(&s.ID, &s.TenantID, &s.SessionID, &actorID, &s.Kind, &s.Fidelity, &harnessType, &s.Version,
 		&s.S3URI, &leaseID, &s.FencingToken, &s.CreatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return s, ErrNotFound
 	}
 	if err != nil {
 		return s, err
+	}
+	if actorID.Valid {
+		s.ActorID = actorID.String
 	}
 	if harnessType.Valid {
 		s.HarnessType = harnessType.String
@@ -366,11 +372,14 @@ func insertSnapshotTx(ctx context.Context, tx pgx.Tx, s *Snapshot) (string, int6
 	if s.CreatedAt.IsZero() {
 		s.CreatedAt = time.Now().UTC()
 	}
+	if s.Fidelity == "" {
+		s.Fidelity = contracts.FidelityRootfs
+	}
 	tag, err := tx.Exec(ctx, `
-		INSERT INTO snapshots (id, tenant_id, session_id, kind, harness_type, version, s3_uri, lease_id, fencing_token, created_at)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+		INSERT INTO snapshots (id, tenant_id, session_id, actor_id, kind, fidelity, harness_type, version, s3_uri, lease_id, fencing_token, created_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
 		ON CONFLICT (session_id, kind, version) DO NOTHING`,
-		s.ID, s.TenantID, s.SessionID, s.Kind, textOrNil(s.HarnessType),
+		s.ID, s.TenantID, s.SessionID, textOrNil(s.ActorID), s.Kind, s.Fidelity, textOrNil(s.HarnessType),
 		s.Version, s.S3URI, textOrNil(s.LeaseID), s.FencingToken, s.CreatedAt,
 	)
 	if err != nil {
@@ -722,6 +731,771 @@ func (p *Postgres) ListExpiredLeases(ctx context.Context, now time.Time) ([]Leas
 		out = append(out, l)
 	}
 	return out, rows.Err()
+}
+
+const actorColumns = `id, tenant_id, session_id, agent_id, workspace_id, status, fidelity, runtime_class, COALESCE(runtime_config_json, '{}'::jsonb), last_snapshot_id, last_snapshot_fidelity, last_workspace_version, worker_id, fencing_token, idle_since, suspended_at, created_at, updated_at`
+
+func scanActor(row scanner) (contracts.Actor, error) {
+	var a contracts.Actor
+	var status, fidelity string
+	var runtimeConfigRaw []byte
+	var workspaceID, workerID, lastSnapshotID pgtype.Text
+	var idleSince, suspendedAt pgtype.Timestamptz
+	if err := row.Scan(
+		&a.ID, &a.TenantID, &a.SessionID, &a.AgentID, &workspaceID, &status, &fidelity,
+		&a.RuntimeClass, &runtimeConfigRaw, &lastSnapshotID, &a.LastSnapshotFidelity,
+		&a.LastWorkspaceVersion, &workerID, &a.FencingToken, &idleSince, &suspendedAt,
+		&a.CreatedAt, &a.UpdatedAt,
+	); err != nil {
+		return a, err
+	}
+	a.Status = contracts.ActorStatus(status)
+	a.Fidelity = fidelity
+	if len(runtimeConfigRaw) > 0 {
+		_ = json.Unmarshal(runtimeConfigRaw, &a.RuntimeConfig)
+	}
+	if workspaceID.Valid {
+		a.WorkspaceID = workspaceID.String
+	}
+	if workerID.Valid {
+		a.WorkerID = workerID.String
+	}
+	if lastSnapshotID.Valid {
+		a.LastSnapshotID = lastSnapshotID.String
+	}
+	if idleSince.Valid {
+		v := idleSince.Time
+		a.IdleSince = &v
+	}
+	if suspendedAt.Valid {
+		v := suspendedAt.Time
+		a.SuspendedAt = &v
+	}
+	return a, nil
+}
+
+func (p *Postgres) CreateActor(ctx context.Context, a contracts.Actor) error {
+	if a.CreatedAt.IsZero() {
+		a.CreatedAt = time.Now().UTC()
+	}
+	if a.UpdatedAt.IsZero() {
+		a.UpdatedAt = a.CreatedAt
+	}
+	if a.Status == "" {
+		a.Status = contracts.ActorSuspended
+	}
+	if a.Fidelity == "" {
+		a.Fidelity = contracts.FidelityRootfs
+	}
+	if a.RuntimeClass == "" {
+		a.RuntimeClass = contracts.RuntimeClassRunc
+	}
+	runtimeConfig, err := json.Marshal(a.RuntimeConfig)
+	if err != nil {
+		return err
+	}
+	_, err = p.pool.Exec(ctx, `
+		INSERT INTO actors (id, tenant_id, session_id, agent_id, workspace_id, status, fidelity, runtime_class, runtime_config_json, last_snapshot_id, last_snapshot_fidelity, last_workspace_version, worker_id, fencing_token, idle_since, suspended_at, created_at, updated_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)`,
+		a.ID, a.TenantID, a.SessionID, a.AgentID, textOrNil(a.WorkspaceID), string(a.Status), a.Fidelity,
+		a.RuntimeClass, runtimeConfig, textOrNil(a.LastSnapshotID), a.LastSnapshotFidelity, a.LastWorkspaceVersion,
+		textOrNil(a.WorkerID), a.FencingToken, timeOrNil(a.IdleSince), timeOrNil(a.SuspendedAt), a.CreatedAt, a.UpdatedAt,
+	)
+	if isUniqueViolation(err) {
+		return ErrConflict
+	}
+	return err
+}
+
+func (p *Postgres) GetActor(ctx context.Context, tenantID, actorID string) (contracts.Actor, error) {
+	a, err := scanActor(p.pool.QueryRow(ctx, `
+		SELECT `+actorColumns+` FROM actors WHERE tenant_id=$1 AND id=$2`, tenantID, actorID))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return a, ErrNotFound
+	}
+	return a, err
+}
+
+func (p *Postgres) GetActorBySession(ctx context.Context, tenantID, sessionID string) (contracts.Actor, error) {
+	a, err := scanActor(p.pool.QueryRow(ctx, `
+		SELECT `+actorColumns+` FROM actors WHERE tenant_id=$1 AND session_id=$2`, tenantID, sessionID))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return a, ErrNotFound
+	}
+	return a, err
+}
+
+func (p *Postgres) UpdateActorState(ctx context.Context, tenantID, actorID string, status contracts.ActorStatus, workerID, workspaceID string, idleSince, suspendedAt *time.Time) error {
+	tag, err := p.pool.Exec(ctx, `
+		UPDATE actors
+		SET status=$3, worker_id=$4, workspace_id=COALESCE(NULLIF($5,''), workspace_id),
+		    idle_since=$6, suspended_at=$7, updated_at=now()
+		WHERE tenant_id=$1 AND id=$2`,
+		tenantID, actorID, string(status), textOrNil(workerID), workspaceID,
+		timeOrNil(idleSince), timeOrNil(suspendedAt),
+	)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (p *Postgres) CASBeginResume(ctx context.Context, tenantID, actorID, expectWorkerID string) (bool, error) {
+	var tag pgconn.CommandTag
+	var err error
+	if expectWorkerID != "" {
+		tag, err = p.pool.Exec(ctx, `
+			UPDATE actors SET status='resuming', idle_since=NULL, updated_at=now()
+			WHERE tenant_id=$1 AND id=$2 AND status='running' AND worker_id=$3 AND idle_since IS NOT NULL`,
+			tenantID, actorID, expectWorkerID)
+	} else {
+		tag, err = p.pool.Exec(ctx, `
+			UPDATE actors SET status='resuming', idle_since=NULL, updated_at=now()
+			WHERE tenant_id=$1 AND id=$2 AND status IN ('suspended','failed')`,
+			tenantID, actorID)
+	}
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
+func (p *Postgres) CASBeginSuspend(ctx context.Context, tenantID, actorID, expectWorkerID string, expectIdleSince *time.Time) (bool, error) {
+	var tag pgconn.CommandTag
+	var err error
+	switch {
+	case expectIdleSince != nil:
+		tag, err = p.pool.Exec(ctx, `
+			UPDATE actors SET status='suspending', updated_at=now()
+			WHERE tenant_id=$1 AND id=$2 AND status='running' AND idle_since=$3`,
+			tenantID, actorID, *expectIdleSince)
+	case expectWorkerID != "":
+		tag, err = p.pool.Exec(ctx, `
+			UPDATE actors SET status='suspending', updated_at=now()
+			WHERE tenant_id=$1 AND id=$2 AND status IN ('running','resuming') AND worker_id=$3`,
+			tenantID, actorID, expectWorkerID)
+	default:
+		tag, err = p.pool.Exec(ctx, `
+			UPDATE actors SET status='suspending', updated_at=now()
+			WHERE tenant_id=$1 AND id=$2 AND status IN ('running','resuming')`,
+			tenantID, actorID)
+	}
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
+func (p *Postgres) MarkActorIdle(ctx context.Context, tenantID, actorID, workerID, workspaceID string, idleSince time.Time) error {
+	tag, err := p.pool.Exec(ctx, `
+		UPDATE actors
+		SET status='running', worker_id=$3, workspace_id=COALESCE(NULLIF($4,''), workspace_id),
+		    idle_since=$5, suspended_at=NULL, updated_at=now()
+		WHERE tenant_id=$1 AND id=$2 AND status IN ('resuming','running')`,
+		tenantID, actorID, textOrNil(workerID), workspaceID, idleSince)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrConflict
+	}
+	return nil
+}
+
+func (p *Postgres) MarkActorSuspended(ctx context.Context, tenantID, actorID string) error {
+	tag, err := p.pool.Exec(ctx, `
+		UPDATE actors
+		SET status='suspended', worker_id=NULL, idle_since=NULL, suspended_at=now(), updated_at=now()
+		WHERE tenant_id=$1 AND id=$2`, tenantID, actorID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (p *Postgres) MarkActorFailed(ctx context.Context, tenantID, actorID string) error {
+	tag, err := p.pool.Exec(ctx, `
+		UPDATE actors
+		SET status='failed', worker_id=NULL, idle_since=NULL, updated_at=now()
+		WHERE tenant_id=$1 AND id=$2`, tenantID, actorID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (p *Postgres) ListIdleActors(ctx context.Context, before time.Time) ([]contracts.Actor, error) {
+	rows, err := p.pool.Query(ctx, `
+		SELECT `+actorColumns+` FROM actors
+		WHERE status='running' AND idle_since IS NOT NULL AND idle_since <= $1
+		ORDER BY idle_since ASC LIMIT 100`, before)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []contracts.Actor
+	for rows.Next() {
+		a, err := scanActor(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+func (p *Postgres) ListStaleActors(ctx context.Context, before time.Time) ([]contracts.Actor, error) {
+	rows, err := p.pool.Query(ctx, `
+		SELECT `+actorColumns+` FROM actors
+		WHERE status IN ('resuming','suspending') AND updated_at < $1
+		ORDER BY updated_at ASC LIMIT 100`, before)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []contracts.Actor
+	for rows.Next() {
+		a, err := scanActor(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+func (p *Postgres) ListStaleActorsByStatus(ctx context.Context, status contracts.ActorStatus, before time.Time) ([]contracts.Actor, error) {
+	rows, err := p.pool.Query(ctx, `
+		SELECT `+actorColumns+` FROM actors
+		WHERE status=$1 AND updated_at < $2
+		ORDER BY updated_at ASC LIMIT 100`, string(status), before)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []contracts.Actor
+	for rows.Next() {
+		a, err := scanActor(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+func (p *Postgres) BackfillLegacyActorRuntimeClass(ctx context.Context, runtimeClass string) (int64, error) {
+	if runtimeClass == "" {
+		return 0, nil
+	}
+	tag, err := p.pool.Exec(ctx, `
+		UPDATE actors SET runtime_class=$1, updated_at=now()
+		WHERE runtime_class=$2`, runtimeClass, contracts.RuntimeClassRunc)
+	if err != nil {
+		return 0, err
+	}
+	return tag.RowsAffected(), nil
+}
+
+func (p *Postgres) UpdateActorRuntime(ctx context.Context, tenantID, actorID, runtimeClass, fidelity string, cfg contracts.SandboxConfig, invalidateSnapshot bool) error {
+	rawCfg, err := json.Marshal(cfg)
+	if err != nil {
+		return err
+	}
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	var oldLast string
+	err = tx.QueryRow(ctx, `SELECT COALESCE(last_snapshot_id,'') FROM actors WHERE tenant_id=$1 AND id=$2 FOR UPDATE`, tenantID, actorID).Scan(&oldLast)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		return err
+	}
+	_, err = tx.Exec(ctx, `
+		UPDATE actors
+		SET runtime_class=$3, fidelity=$4, runtime_config_json=$5, updated_at=now(),
+		    last_snapshot_id = CASE WHEN $6 THEN NULL ELSE last_snapshot_id END,
+		    last_snapshot_fidelity = CASE WHEN $6 THEN '' ELSE last_snapshot_fidelity END,
+		    last_workspace_version = CASE WHEN $6 THEN 0 ELSE last_workspace_version END
+		WHERE tenant_id=$1 AND id=$2`,
+		tenantID, actorID, runtimeClass, fidelity, rawCfg, invalidateSnapshot)
+	if err != nil {
+		return err
+	}
+	if invalidateSnapshot && oldLast != "" {
+		if _, err := tx.Exec(ctx, `
+			UPDATE actor_snapshots SET status='invalidated', updated_at=now()
+			WHERE tenant_id=$1 AND id=$2 AND status IN ('ready','creating')`, tenantID, oldLast); err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
+}
+
+const workerColumns = `id, tenant_id, pool, claim_name, sandbox_name, pod_name, pod_fqdn, lease_id, status, actor_id, fencing_token, runtime_class, runtime_version, runtime_mode, node_name, runtime_sandbox_id, hydrated_workspace_version, assigned_at, claim_expires_at, expires_at, released_at, created_at, updated_at`
+
+func scanWorker(row scanner) (Worker, error) {
+	var w Worker
+	var actorID pgtype.Text
+	var assignedAt, claimExpiresAt, expiresAt, releasedAt pgtype.Timestamptz
+	if err := row.Scan(
+		&w.ID, &w.TenantID, &w.Pool, &w.ClaimName, &w.SandboxName, &w.PodName, &w.PodFQDN,
+		&w.LeaseID, &w.Status, &actorID, &w.FencingToken,
+		&w.RuntimeClass, &w.RuntimeVersion, &w.RuntimeMode, &w.NodeName, &w.RuntimeSandboxID, &w.HydratedWorkspaceVersion,
+		&assignedAt, &claimExpiresAt, &expiresAt, &releasedAt, &w.CreatedAt, &w.UpdatedAt,
+	); err != nil {
+		return w, err
+	}
+	if actorID.Valid {
+		w.ActorID = actorID.String
+	}
+	if assignedAt.Valid {
+		v := assignedAt.Time
+		w.AssignedAt = &v
+	}
+	if claimExpiresAt.Valid {
+		v := claimExpiresAt.Time
+		w.ClaimExpiresAt = &v
+	}
+	if expiresAt.Valid {
+		v := expiresAt.Time
+		w.ExpiresAt = &v
+	}
+	if releasedAt.Valid {
+		v := releasedAt.Time
+		w.ReleasedAt = &v
+	}
+	return w, nil
+}
+
+func (p *Postgres) CreateWorker(ctx context.Context, w Worker) error {
+	if w.ID == "" {
+		w.ID = NewID()
+	}
+	if w.CreatedAt.IsZero() {
+		w.CreatedAt = time.Now().UTC()
+	}
+	if w.UpdatedAt.IsZero() {
+		w.UpdatedAt = w.CreatedAt
+	}
+	if w.Status == "" {
+		w.Status = WorkerStatusActive
+	}
+	if w.RuntimeClass == "" {
+		w.RuntimeClass = contracts.RuntimeClassRunc
+	}
+	if w.RuntimeMode == "" {
+		w.RuntimeMode = RuntimeModeNative
+	}
+	_, err := p.pool.Exec(ctx, `
+		INSERT INTO workers (id, tenant_id, pool, claim_name, sandbox_name, pod_name, pod_fqdn, lease_id, status, actor_id, fencing_token, runtime_class, runtime_version, runtime_mode, node_name, runtime_sandbox_id, hydrated_workspace_version, assigned_at, claim_expires_at, expires_at, released_at, created_at, updated_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23)`,
+		w.ID, w.TenantID, w.Pool, w.ClaimName, w.SandboxName, w.PodName, w.PodFQDN,
+		w.LeaseID, w.Status, textOrNil(w.ActorID), w.FencingToken,
+		w.RuntimeClass, w.RuntimeVersion, w.RuntimeMode, w.NodeName, w.RuntimeSandboxID, w.HydratedWorkspaceVersion,
+		timeOrNil(w.AssignedAt), timeOrNil(w.ClaimExpiresAt), timeOrNil(w.ExpiresAt), timeOrNil(w.ReleasedAt),
+		w.CreatedAt, w.UpdatedAt,
+	)
+	if isUniqueViolation(err) {
+		return ErrConflict
+	}
+	return err
+}
+
+func (p *Postgres) GetWorker(ctx context.Context, tenantID, workerID string) (Worker, error) {
+	w, err := scanWorker(p.pool.QueryRow(ctx, `
+		SELECT `+workerColumns+` FROM workers WHERE tenant_id=$1 AND id=$2`, tenantID, workerID))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return w, ErrNotFound
+	}
+	return w, err
+}
+
+func (p *Postgres) GetActiveWorkerForActor(ctx context.Context, tenantID, actorID string) (Worker, error) {
+	w, err := scanWorker(p.pool.QueryRow(ctx, `
+		SELECT `+workerColumns+` FROM workers
+		WHERE tenant_id=$1 AND actor_id=$2 AND status='active'
+		ORDER BY assigned_at DESC NULLS LAST LIMIT 1`, tenantID, actorID))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return w, ErrNotFound
+	}
+	return w, err
+}
+
+func (p *Postgres) UpdateWorker(ctx context.Context, tenantID, workerID, sandboxName, podName, podFQDN string, claimExpiresAt, assignedAt *time.Time) error {
+	tag, err := p.pool.Exec(ctx, `
+		UPDATE workers SET
+			sandbox_name = COALESCE(NULLIF($3,''), sandbox_name),
+			pod_name = COALESCE(NULLIF($4,''), pod_name),
+			pod_fqdn = COALESCE(NULLIF($5,''), pod_fqdn),
+			claim_expires_at = COALESCE($6::timestamptz, claim_expires_at),
+			assigned_at = COALESCE($7::timestamptz, assigned_at),
+			updated_at = now()
+		WHERE tenant_id=$1 AND id=$2`,
+		tenantID, workerID, sandboxName, podName, podFQDN, timeOrNil(claimExpiresAt), timeOrNil(assignedAt),
+	)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (p *Postgres) UpdateWorkerLease(ctx context.Context, tenantID, workerID string, expiresAt time.Time, fencingToken int64) error {
+	tag, err := p.pool.Exec(ctx, `
+		UPDATE workers
+		SET expires_at=$3, fencing_token=GREATEST(fencing_token, $4), updated_at=now()
+		WHERE tenant_id=$1 AND id=$2`,
+		tenantID, workerID, expiresAt, fencingToken,
+	)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (p *Postgres) UpdateWorkerHydratedWorkspace(ctx context.Context, tenantID, workerID string, wsVersion int64) error {
+	tag, err := p.pool.Exec(ctx, `
+		UPDATE workers
+		SET hydrated_workspace_version=$3, updated_at=now()
+		WHERE tenant_id=$1 AND id=$2`, tenantID, workerID, wsVersion)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (p *Postgres) ReleaseWorker(ctx context.Context, tenantID, workerID string) error {
+	tag, err := p.pool.Exec(ctx, `
+		UPDATE workers
+		SET status='released', released_at=COALESCE(released_at, now()), updated_at=now()
+		WHERE tenant_id=$1 AND id=$2`, tenantID, workerID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (p *Postgres) ListExpiredWorkers(ctx context.Context, now time.Time) ([]Worker, error) {
+	rows, err := p.pool.Query(ctx, `
+		SELECT `+workerColumns+` FROM workers
+		WHERE status='active' AND expires_at IS NOT NULL AND expires_at < $1
+		ORDER BY expires_at ASC LIMIT 100`, now)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Worker
+	for rows.Next() {
+		w, err := scanWorker(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, w)
+	}
+	return out, rows.Err()
+}
+
+const actorSnapshotColumns = `id, tenant_id, actor_id, session_id, parent_snapshot_id, fidelity, status, runtime_class, runtime_version, arch, image_digest, build_tag, sandbox_config_hash, workspace_id, workspace_version_at_capture, checkpoint_version_at_capture, manifest_uri, size_bytes, created_at, updated_at`
+
+func scanActorSnapshot(row scanner) (ActorSnapshot, error) {
+	var s ActorSnapshot
+	var parentID, workspaceID pgtype.Text
+	if err := row.Scan(
+		&s.ID, &s.TenantID, &s.ActorID, &s.SessionID, &parentID, &s.Fidelity, &s.Status,
+		&s.RuntimeClass, &s.RuntimeVersion, &s.Arch, &s.ImageDigest, &s.BuildTag,
+		&s.SandboxConfigHash, &workspaceID, &s.WorkspaceVersionAtCapture,
+		&s.CheckpointVersionAtCapture, &s.ManifestURI, &s.SizeBytes, &s.CreatedAt, &s.UpdatedAt,
+	); err != nil {
+		return s, err
+	}
+	if parentID.Valid {
+		s.ParentSnapshotID = parentID.String
+	}
+	if workspaceID.Valid {
+		s.WorkspaceID = workspaceID.String
+	}
+	return s, nil
+}
+
+func (p *Postgres) CreateActorSnapshot(ctx context.Context, s ActorSnapshot) error {
+	if s.ID == "" {
+		s.ID = NewID()
+	}
+	now := time.Now().UTC()
+	if s.CreatedAt.IsZero() {
+		s.CreatedAt = now
+	}
+	if s.UpdatedAt.IsZero() {
+		s.UpdatedAt = s.CreatedAt
+	}
+	if s.Status == "" {
+		s.Status = SnapshotStatusCreating
+	}
+	if s.Arch == "" {
+		s.Arch = "amd64"
+	}
+	_, err := p.pool.Exec(ctx, `
+		INSERT INTO actor_snapshots (id, tenant_id, actor_id, session_id, parent_snapshot_id, fidelity, status, runtime_class, runtime_version, arch, image_digest, build_tag, sandbox_config_hash, workspace_id, workspace_version_at_capture, checkpoint_version_at_capture, manifest_uri, size_bytes, created_at, updated_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)`,
+		s.ID, s.TenantID, s.ActorID, s.SessionID, textOrNil(s.ParentSnapshotID), s.Fidelity, s.Status,
+		s.RuntimeClass, s.RuntimeVersion, s.Arch, s.ImageDigest, s.BuildTag, s.SandboxConfigHash,
+		textOrNil(s.WorkspaceID), s.WorkspaceVersionAtCapture, s.CheckpointVersionAtCapture,
+		s.ManifestURI, s.SizeBytes, s.CreatedAt, s.UpdatedAt)
+	if isUniqueViolation(err) {
+		return ErrConflict
+	}
+	return err
+}
+
+func (p *Postgres) GetActorSnapshot(ctx context.Context, tenantID, snapshotID string) (ActorSnapshot, error) {
+	s, err := scanActorSnapshot(p.pool.QueryRow(ctx, `
+		SELECT `+actorSnapshotColumns+` FROM actor_snapshots
+		WHERE tenant_id=$1 AND id=$2`, tenantID, snapshotID))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return s, ErrNotFound
+	}
+	return s, err
+}
+
+func (p *Postgres) UpdateActorSnapshotStatus(ctx context.Context, tenantID, snapshotID, status, manifestURI string, sizeBytes int64) error {
+	tag, err := p.pool.Exec(ctx, `
+		UPDATE actor_snapshots
+		SET status=$3,
+		    manifest_uri=COALESCE(NULLIF($4,''), manifest_uri),
+		    size_bytes=CASE WHEN $5 > 0 THEN $5 ELSE size_bytes END,
+		    updated_at=now()
+		WHERE tenant_id=$1 AND id=$2`,
+		tenantID, snapshotID, status, manifestURI, sizeBytes)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (p *Postgres) ListActorSnapshots(ctx context.Context, tenantID, actorID string, limit int) ([]ActorSnapshot, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	rows, err := p.pool.Query(ctx, `
+		SELECT `+actorSnapshotColumns+` FROM actor_snapshots
+		WHERE tenant_id=$1 AND actor_id=$2
+		ORDER BY created_at DESC, id DESC LIMIT $3`, tenantID, actorID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ActorSnapshot
+	for rows.Next() {
+		s, err := scanActorSnapshot(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
+func (p *Postgres) ListPrunableActorSnapshots(ctx context.Context, keepPerActor int, staleBefore time.Time) ([]ActorSnapshot, error) {
+	rows, err := p.pool.Query(ctx, `SELECT `+actorSnapshotColumns+` FROM actor_snapshots ORDER BY created_at DESC, id DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var all []ActorSnapshot
+	for rows.Next() {
+		s, err := scanActorSnapshot(rows)
+		if err != nil {
+			rows.Close()
+			return nil, err
+		}
+		all = append(all, s)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+	// Protect snapshots referenced by an actor's last_snapshot_id.
+	protected := map[string]bool{}
+	arows, err := p.pool.Query(ctx, `SELECT last_snapshot_id FROM actors WHERE last_snapshot_id IS NOT NULL AND last_snapshot_id <> ''`)
+	if err != nil {
+		return nil, err
+	}
+	for arows.Next() {
+		var id string
+		if err := arows.Scan(&id); err != nil {
+			arows.Close()
+			return nil, err
+		}
+		protected[id] = true
+	}
+	arows.Close()
+	if err := arows.Err(); err != nil {
+		return nil, err
+	}
+	return prunableActorSnapshots(all, protected, keepPerActor, staleBefore), nil
+}
+
+func (p *Postgres) ListCreatingActorSnapshots(ctx context.Context, before time.Time) ([]ActorSnapshot, error) {
+	rows, err := p.pool.Query(ctx, `
+		SELECT `+actorSnapshotColumns+` FROM actor_snapshots
+		WHERE status='creating' AND updated_at < $1
+		ORDER BY created_at ASC LIMIT 500`, before)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ActorSnapshot
+	for rows.Next() {
+		s, err := scanActorSnapshot(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
+func (p *Postgres) ListAllActorSnapshots(ctx context.Context) ([]ActorSnapshot, error) {
+	rows, err := p.pool.Query(ctx, `SELECT `+actorSnapshotColumns+` FROM actor_snapshots ORDER BY created_at ASC, id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ActorSnapshot
+	for rows.Next() {
+		s, err := scanActorSnapshot(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
+func (p *Postgres) MarkActorSuspendedWithSnapshot(ctx context.Context, tenantID, actorID, snapshotID, fidelity string, wsVersion int64) error {
+	tag, err := p.pool.Exec(ctx, `
+		UPDATE actors
+		SET status='suspended', worker_id=NULL, idle_since=NULL, suspended_at=now(),
+		    last_snapshot_id=$3, last_snapshot_fidelity=$4, last_workspace_version=$5,
+		    updated_at=now()
+		WHERE tenant_id=$1 AND id=$2`,
+		tenantID, actorID, textOrNil(snapshotID), fidelity, wsVersion)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+const goldenSnapshotColumns = `id, tenant_id, agent_id, fidelity, status, runtime_class, runtime_version, arch, image_digest, build_tag, sandbox_config_hash, manifest_uri, size_bytes, created_at, updated_at`
+
+func scanGoldenSnapshot(row scanner) (GoldenSnapshot, error) {
+	var g GoldenSnapshot
+	err := row.Scan(&g.ID, &g.TenantID, &g.AgentID, &g.Fidelity, &g.Status,
+		&g.RuntimeClass, &g.RuntimeVersion, &g.Arch, &g.ImageDigest, &g.BuildTag,
+		&g.SandboxConfigHash, &g.ManifestURI, &g.SizeBytes, &g.CreatedAt, &g.UpdatedAt)
+	return g, err
+}
+
+func (p *Postgres) CreateGoldenSnapshot(ctx context.Context, g GoldenSnapshot) error {
+	if g.ID == "" {
+		g.ID = NewID()
+	}
+	now := time.Now().UTC()
+	if g.CreatedAt.IsZero() {
+		g.CreatedAt = now
+	}
+	if g.UpdatedAt.IsZero() {
+		g.UpdatedAt = g.CreatedAt
+	}
+	if g.Status == "" {
+		g.Status = SnapshotStatusCreating
+	}
+	if g.Arch == "" {
+		g.Arch = "amd64"
+	}
+	_, err := p.pool.Exec(ctx, `
+		INSERT INTO golden_snapshots (id, tenant_id, agent_id, fidelity, status, runtime_class, runtime_version, arch, image_digest, build_tag, sandbox_config_hash, manifest_uri, size_bytes, created_at, updated_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
+		g.ID, g.TenantID, g.AgentID, g.Fidelity, g.Status, g.RuntimeClass, g.RuntimeVersion,
+		g.Arch, g.ImageDigest, g.BuildTag, g.SandboxConfigHash, g.ManifestURI, g.SizeBytes,
+		g.CreatedAt, g.UpdatedAt)
+	if isUniqueViolation(err) {
+		return ErrConflict
+	}
+	return err
+}
+
+func (p *Postgres) GetGoldenSnapshot(ctx context.Context, tenantID, goldenID string) (GoldenSnapshot, error) {
+	g, err := scanGoldenSnapshot(p.pool.QueryRow(ctx, `
+		SELECT `+goldenSnapshotColumns+` FROM golden_snapshots
+		WHERE tenant_id=$1 AND id=$2`, tenantID, goldenID))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return g, ErrNotFound
+	}
+	return g, err
+}
+
+func (p *Postgres) UpdateGoldenSnapshotStatus(ctx context.Context, tenantID, goldenID, status, manifestURI string, sizeBytes int64) error {
+	tag, err := p.pool.Exec(ctx, `
+		UPDATE golden_snapshots
+		SET status=$3,
+		    manifest_uri=COALESCE(NULLIF($4,''), manifest_uri),
+		    size_bytes=CASE WHEN $5 > 0 THEN $5 ELSE size_bytes END,
+		    updated_at=now()
+		WHERE tenant_id=$1 AND id=$2`,
+		tenantID, goldenID, status, manifestURI, sizeBytes)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (p *Postgres) SetAgentGoldenSnapshot(ctx context.Context, tenantID, agentID, goldenID string) error {
+	tag, err := p.pool.Exec(ctx, `
+		UPDATE agents SET golden_snapshot_id=$3, updated_at=now()
+		WHERE tenant_id=$1 AND id=$2`, tenantID, agentID, textOrNil(goldenID))
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 func lockSessionTx(ctx context.Context, tx pgx.Tx, tenantID, sessionID string) error {

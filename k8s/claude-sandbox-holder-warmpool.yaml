@@ -1,0 +1,10 @@
+# Pre-warmed Holder Pods for fidelity=memory gVisor sandboxes (M2).
+apiVersion: extensions.agents.x-k8s.io/v1beta1
+kind: SandboxWarmPool
+metadata:
+  name: claude-sandbox-pool-holder
+  namespace: default
+spec:
+  replicas: 2
+  sandboxTemplateRef:
+    name: claude-sandbox-template-holder

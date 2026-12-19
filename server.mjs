@@ -21,7 +21,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { getHarness } from "./harness/index.mjs";
 import { runOnce } from "./cli.mjs";
 
@@ -42,6 +42,11 @@ const BUILD = (() => {
     return "dev";
   }
 })();
+
+const STARTED_AT = Date.now();
+let quiescing = false;
+let harnessPreloaded = false;
+let workspaceDirty = false;
 
 let lastActivity = Date.now();
 function touch() {
@@ -439,7 +444,145 @@ async function hydrateWorkspace(payload) {
   for (const d of dirs.filter((x) => x.path === ".workspace" || x.path.startsWith(".workspace/"))) {
     await fsp.chmod(workspaceFull(workspaceDir, d.path), 0o555).catch(() => {});
   }
+  workspaceDirty = false;
   return { ok: true, entries: entries.length, bytes: totalBytes };
+}
+
+async function hydrateWorkspaceIncremental(payload) {
+  const workspaceDir = payloadWorkspaceDir(payload);
+  await fsp.mkdir(workspaceDir, { recursive: true });
+  const manifest = await fetchWorkspaceManifest(payload);
+  const entries = manifest.entries || [];
+  const dirs = entries
+    .filter((e) => e.type === "dir")
+    .map((e) => ({ ...e, path: cleanWorkspaceRel(e.path) }))
+    .sort((a, b) => a.path.localeCompare(b.path));
+  const files = entries
+    .filter((e) => e.type === "file")
+    .map((e) => ({ ...e, path: cleanWorkspaceRel(e.path) }));
+  const links = entries
+    .filter((e) => e.type === "symlink")
+    .map((e) => ({ ...e, path: cleanWorkspaceRel(e.path) }));
+  const wanted = new Set();
+  for (const e of dirs) wanted.add(e.path);
+  for (const e of files) wanted.add(e.path);
+  for (const e of links) wanted.add(e.path);
+
+  // Remove obsolete paths bottom-up without disturbing kept files. Control
+  // files (.ccs-*) owned by the gateway are always preserved.
+  let removed = 0;
+  const prune = async (dirFull, dirRel) => {
+    if (dirRel === ".workspace" || dirRel.startsWith(".workspace/")) {
+      // .workspace is locked read-only after hydrate; reopen while syncing.
+      await fsp.chmod(dirFull, 0o755).catch(() => {});
+    }
+    let list;
+    try {
+      list = await fsp.readdir(dirFull, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const d of list) {
+      const rel = dirRel ? `${dirRel}/${d.name}` : d.name;
+      if (rel.split("/")[0].startsWith(".ccs-")) continue;
+      const full = path.join(dirFull, d.name);
+      if (d.isDirectory()) {
+        await prune(full, rel);
+        if (!wanted.has(rel)) {
+          try {
+            await fsp.rmdir(full);
+            removed++;
+          } catch {
+            /* non-empty directory with wanted descendants */
+          }
+        }
+      } else if (!wanted.has(rel)) {
+        await fsp.rm(full, { force: true });
+        removed++;
+      }
+    }
+  };
+  await prune(workspaceDir, "");
+
+  for (const d of dirs) {
+    await fsp.mkdir(workspaceFull(workspaceDir, d.path), { recursive: true, mode: 0o755 });
+  }
+
+  const base = String(payload.base_url || "").replace(/\/+$/, "");
+  const wsID = encodeURIComponent(payload.workspace_id || "");
+  let totalBytes = 0;
+  let downloaded = 0;
+  let skipped = 0;
+  const download = async (e) => {
+    const full = workspaceFull(workspaceDir, e.path);
+    await fsp.mkdir(path.dirname(full), { recursive: true });
+    if (e.path.startsWith(".workspace/")) {
+      await fsp.chmod(path.dirname(full), 0o755).catch(() => {});
+    }
+    const mode = e.path.startsWith(".workspace/") ? 0o444 : (e.mode ? e.mode & 0o777 : 0o644);
+    const st = await fsp.lstat(full).catch(() => null);
+    if (st && st.isFile() && st.size === e.size) {
+      let same = true;
+      if (e.sha256) same = (await hashFile(full)) === e.sha256;
+      if (same) {
+        if ((st.mode & 0o777) !== mode) await fsp.chmod(full, mode).catch(() => {});
+        skipped++;
+        return;
+      }
+    }
+    const res = await fetch(`${base}/internal/workspaces/${wsID}/blobs/${e.sha256}`, {
+      headers: syncHeaders(payload.token),
+    });
+    if (!res.ok || !res.body) {
+      throw new Error(`download blob ${String(e.sha256).slice(0, 12)}: HTTP ${res.status}`);
+    }
+    const tmp = path.join(path.dirname(full), `.ccs-tmp-${crypto.randomBytes(6).toString("hex")}`);
+    try {
+      await pipeline(Readable.fromWeb(res.body), fs.createWriteStream(tmp));
+      const lst = await fsp.stat(tmp);
+      if (e.sha256) {
+        const got = await hashFile(tmp);
+        if (got !== e.sha256) throw new Error(`blob checksum mismatch: ${e.path}`);
+      }
+      totalBytes += lst.size;
+      await fsp.chmod(tmp, mode);
+      await fsp.rename(tmp, full);
+      downloaded++;
+    } catch (err) {
+      await fsp.rm(tmp, { force: true }).catch(() => {});
+      throw err;
+    }
+  };
+
+  let next = 0;
+  const worker = async () => {
+    while (true) {
+      const i = next++;
+      if (i >= files.length) return;
+      await download(files[i]);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(4, files.length || 1) }, worker));
+
+  for (const l of links) {
+    const full = workspaceFull(workspaceDir, l.path);
+    const target = String(l.target || "");
+    const resolved = path.resolve(path.dirname(full), target);
+    if (resolved !== workspaceDir && !resolved.startsWith(workspaceDir + path.sep)) {
+      continue;
+    }
+    await fsp.mkdir(path.dirname(full), { recursive: true });
+    const cur = await fsp.readlink(full).catch(() => null);
+    if (cur === target) continue;
+    await fsp.rm(full, { recursive: true, force: true });
+    await fsp.symlink(target, full).catch(() => {});
+  }
+
+  for (const d of dirs.filter((x) => x.path === ".workspace" || x.path.startsWith(".workspace/"))) {
+    await fsp.chmod(workspaceFull(workspaceDir, d.path), 0o555).catch(() => {});
+  }
+  workspaceDirty = false;
+  return { ok: true, entries: entries.length, bytes: totalBytes, downloaded, skipped, removed };
 }
 
 async function hashFile(full) {
@@ -543,7 +686,9 @@ async function handleWorkspaceSync(pathname, req, res) {
   }
   try {
     if (pathname === "/v1/workspace/hydrate") {
-      const out = await hydrateWorkspace(payload);
+      const out = payload.incremental === true
+        ? await hydrateWorkspaceIncremental(payload)
+        : await hydrateWorkspace(payload);
       return send(res, 200, out);
     }
     const out = await dehydrateWorkspace(payload);
@@ -561,12 +706,83 @@ const server = http.createServer(async (req, res) => {
 
   try {
     if (req.method === "GET" && (pathname === "/" || pathname === "/healthz")) {
+      if (quiescing) quiescing = false;
+      touch();
       return send(res, 200, {
         status: "ok",
         message: "Claude Code sandbox runtime is active.",
         base_dir: BASE_DIR,
         build: BUILD,
       });
+    }
+
+    if (req.method === "GET" && pathname === "/v1/runtime/info") {
+      const mem = process.memoryUsage();
+      return send(res, 200, {
+        build: BUILD,
+        pid: process.pid,
+        uptime_ms: Date.now() - STARTED_AT,
+        rss_bytes: mem.rss,
+        active_turn: activeTurn ? activeTurn.turnId : null,
+        workspace_dirty: workspaceDirty,
+        harness_preloaded: harnessPreloaded,
+        quiescing,
+      });
+    }
+
+    if (req.method === "POST" && pathname === "/v1/runtime/warmup") {
+      let payload = {};
+      try {
+        const raw = await readBody(req);
+        if (raw.length) payload = JSON.parse(raw.toString("utf8"));
+      } catch {
+        /* empty/invalid body is tolerated for warmup */
+      }
+      const harness = getHarness(payload.harness_type || "claude-agent-sdk");
+      if (harness && typeof harness.warmup === "function") {
+        try {
+          await harness.warmup();
+        } catch (err) {
+          console.error(`[runtime] warmup: ${err?.message || err}`);
+        }
+      }
+      harnessPreloaded = true;
+      touch();
+      return send(res, 200, { ok: true, harness_preloaded: true, build: BUILD });
+    }
+
+    if (req.method === "POST" && pathname === "/v1/runtime/resume-ack") {
+      quiescing = false;
+      touch();
+      return send(res, 200, { ok: true, quiescing: false, build: BUILD, pid: process.pid });
+    }
+
+    if (req.method === "POST" && pathname === "/v1/runtime/quiesce") {
+      if (activeTurn !== null) {
+        return send(res, 409, { message: "a turn is active", active_turn: activeTurn.turnId });
+      }
+      quiescing = true;
+      touch();
+      try {
+        spawnSync("sync", { stdio: "ignore" });
+      } catch {
+        /* best-effort flush */
+      }
+      try {
+        server.closeIdleConnections();
+      } catch {
+        /* ignore */
+      }
+      res.on("finish", () => {
+        setTimeout(() => {
+          try {
+            server.closeIdleConnections();
+          } catch {
+            /* ignore */
+          }
+        }, 10).unref();
+      });
+      return send(res, 200, { ok: true, quiescing: true, active_turn: null }, { Connection: "close" });
     }
 
     if (req.method === "POST" && pathname === "/execute") {
@@ -582,6 +798,7 @@ const server = http.createServer(async (req, res) => {
 
       const limit = payload.timeout_seconds > 0 ? Math.min(EXEC_TIMEOUT_MS, payload.timeout_seconds * 1000) : EXEC_TIMEOUT_MS;
       const result = await runCommand(command, limit);
+      workspaceDirty = true;
       console.error(`[exec] ${JSON.stringify(command.slice(0, 120))} -> exit=${result.exit_code} timed_out=${result.timed_out}`);
       return send(res, 200, result);
     }
@@ -621,6 +838,9 @@ const server = http.createServer(async (req, res) => {
       }
       if (activeTurn) {
         return send(res, 409, { message: "a turn is already running" });
+      }
+      if (quiescing) {
+        return send(res, 503, { message: "runtime is quiescing" });
       }
 
       const workspace = path.resolve(payload.workspace || BASE_DIR);
@@ -676,6 +896,8 @@ const server = http.createServer(async (req, res) => {
         });
       } finally {
         if (activeTurn?.turnId === payload.turn_id) activeTurn = null;
+        workspaceDirty = true;
+        touch();
         if (!res.writableEnded) res.end();
       }
       return;
@@ -752,6 +974,7 @@ const server = http.createServer(async (req, res) => {
         await fsp.rm(tmp, { force: true }).catch(() => {});
         return send(res, 500, { message: err.message });
       }
+      workspaceDirty = true;
       return send(res, 200, { ok: true, path: rel, bytes });
     }
 
@@ -763,6 +986,7 @@ const server = http.createServer(async (req, res) => {
       const full = safePath(file.filename);
       await fsp.mkdir(path.dirname(full), { recursive: true });
       await fsp.writeFile(full, file.content);
+      workspaceDirty = true;
       return send(res, 200, { message: `File '${file.filename}' uploaded successfully.` });
     }
 

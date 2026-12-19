@@ -216,3 +216,130 @@ func TestMemoryRecoverStaleStatePreservesQueuedAndActive(t *testing.T) {
 		t.Fatalf("ListQueuedTurns = %+v, %v", queued, err)
 	}
 }
+
+func TestMemoryActorsAndWorkers(t *testing.T) {
+	ctx := context.Background()
+	m := NewMemory()
+	now := time.Now().UTC()
+
+	actor := contracts.Actor{
+		ID: "act_1", TenantID: "t1", SessionID: "s_1", AgentID: "a1", WorkspaceID: "ws_1",
+		Status: contracts.ActorSuspended, Fidelity: contracts.FidelityRootfs,
+		CreatedAt: now, UpdatedAt: now,
+	}
+	if err := m.CreateActor(ctx, actor); err != nil {
+		t.Fatalf("CreateActor: %v", err)
+	}
+	if err := m.CreateActor(ctx, actor); !errors.Is(err, ErrConflict) {
+		t.Fatalf("duplicate actor = %v, want ErrConflict", err)
+	}
+	if err := m.CreateActor(ctx, contracts.Actor{
+		ID: "act_2", TenantID: "t1", SessionID: "s_1", AgentID: "a1",
+	}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("duplicate session actor = %v, want ErrConflict", err)
+	}
+	got, err := m.GetActorBySession(ctx, "t1", "s_1")
+	if err != nil || got.ID != "act_1" {
+		t.Fatalf("GetActorBySession = %+v, %v", got, err)
+	}
+
+	if ok, err := m.CASBeginResume(ctx, "t1", "act_1", ""); err != nil || !ok {
+		t.Fatalf("CASBeginResume from suspended = %v, %v", ok, err)
+	}
+	if stale, err := m.ListStaleActors(ctx, time.Now().Add(time.Hour)); err != nil || len(stale) != 1 {
+		t.Fatalf("ListStaleActors = %+v, %v; want 1", stale, err)
+	}
+	if ok, _ := m.CASBeginResume(ctx, "t1", "act_1", ""); ok {
+		t.Fatalf("CASBeginResume from resuming should fail")
+	}
+	claimExp := now.Add(time.Hour)
+	expires := now.Add(time.Minute)
+	worker := Worker{
+		ID: "wrk_1", TenantID: "t1", Pool: "pool", ClaimName: "claim_1",
+		SandboxName: "sb_1", PodName: "pod_1", PodFQDN: "sb_1.default.svc",
+		LeaseID: "lease_1", Status: WorkerStatusActive, ActorID: "act_1",
+		ClaimExpiresAt: &claimExp, ExpiresAt: &expires,
+	}
+	if err := m.CreateWorker(ctx, worker); err != nil {
+		t.Fatalf("CreateWorker: %v", err)
+	}
+	if err := m.CreateWorker(ctx, Worker{
+		ID: "wrk_2", TenantID: "t1", ClaimName: "claim_2", ActorID: "act_1",
+	}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("second active worker = %v, want ErrConflict", err)
+	}
+	if err := m.UpdateActorState(ctx, "t1", "act_1", contracts.ActorRunning, "wrk_1", "ws_1", nil, nil); err != nil {
+		t.Fatalf("UpdateActorState: %v", err)
+	}
+	idle := now.Add(-time.Hour)
+	if err := m.MarkActorIdle(ctx, "t1", "act_1", "wrk_1", "ws_1", idle); err != nil {
+		t.Fatalf("MarkActorIdle: %v", err)
+	}
+	idleActors, err := m.ListIdleActors(ctx, now.Add(-time.Minute))
+	if err != nil || len(idleActors) != 1 || idleActors[0].ID != "act_1" {
+		t.Fatalf("ListIdleActors = %+v, %v", idleActors, err)
+	}
+	if ok, err := m.CASBeginResume(ctx, "t1", "act_1", "wrk_1"); err != nil || !ok {
+		t.Fatalf("CASBeginResume warm reuse = %v, %v", ok, err)
+	}
+	idle2 := now.Add(-30 * time.Minute)
+	if err := m.MarkActorIdle(ctx, "t1", "act_1", "wrk_1", "ws_1", idle2); err != nil {
+		t.Fatalf("MarkActorIdle again: %v", err)
+	}
+	if ok, err := m.CASBeginSuspend(ctx, "t1", "act_1", "wrk_1", &idle); err != nil || ok {
+		t.Fatalf("CASBeginSuspend with stale idle_since = %v, %v; want false", ok, err)
+	}
+	if ok, err := m.CASBeginSuspend(ctx, "t1", "act_1", "wrk_1", &idle2); err != nil || !ok {
+		t.Fatalf("CASBeginSuspend idle = %v, %v", ok, err)
+	}
+	if err := m.MarkActorSuspended(ctx, "t1", "act_1"); err != nil {
+		t.Fatalf("MarkActorSuspended: %v", err)
+	}
+	got, _ = m.GetActor(ctx, "t1", "act_1")
+	if got.Status != contracts.ActorSuspended || got.WorkerID != "" || got.IdleSince != nil || got.SuspendedAt == nil {
+		t.Fatalf("actor after suspend = %+v", got)
+	}
+
+	active, err := m.GetActiveWorkerForActor(ctx, "t1", "act_1")
+	if err != nil || active.ID != "wrk_1" {
+		t.Fatalf("GetActiveWorkerForActor = %+v, %v", active, err)
+	}
+	newClaimExp := now.Add(2 * time.Hour)
+	newAssigned := now.Add(time.Second)
+	if err := m.UpdateWorker(ctx, "t1", "wrk_1", "sb_new", "pod_new", "sb_new.default.svc", &newClaimExp, &newAssigned); err != nil {
+		t.Fatalf("UpdateWorker: %v", err)
+	}
+	updated, _ := m.GetWorker(ctx, "t1", "wrk_1")
+	if updated.SandboxName != "sb_new" || updated.PodName != "pod_new" || updated.ClaimExpiresAt == nil ||
+		!updated.ClaimExpiresAt.Equal(newClaimExp) {
+		t.Fatalf("worker after UpdateWorker = %+v", updated)
+	}
+	expired, err := m.ListExpiredWorkers(ctx, now.Add(2*time.Minute))
+	if err != nil || len(expired) != 1 {
+		t.Fatalf("ListExpiredWorkers = %+v, %v", expired, err)
+	}
+	newExpiry := now.Add(time.Hour)
+	if err := m.UpdateWorkerLease(ctx, "t1", "wrk_1", newExpiry, 9); err != nil {
+		t.Fatalf("UpdateWorkerLease: %v", err)
+	}
+	updated, _ = m.GetWorker(ctx, "t1", "wrk_1")
+	if updated.FencingToken != 9 || updated.ExpiresAt == nil || !updated.ExpiresAt.Equal(newExpiry) {
+		t.Fatalf("worker after lease update = %+v", updated)
+	}
+	if expired, _ := m.ListExpiredWorkers(ctx, now); len(expired) != 0 {
+		t.Fatalf("unexpected expired workers: %+v", expired)
+	}
+	if err := m.ReleaseWorker(ctx, "t1", "wrk_1"); err != nil {
+		t.Fatalf("ReleaseWorker: %v", err)
+	}
+	if _, err := m.GetActiveWorkerForActor(ctx, "t1", "act_1"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("active worker after release = %v, want ErrNotFound", err)
+	}
+	if err := m.MarkActorFailed(ctx, "t1", "act_1"); err != nil {
+		t.Fatalf("MarkActorFailed: %v", err)
+	}
+	failed, _ := m.GetActor(ctx, "t1", "act_1")
+	if failed.Status != contracts.ActorFailed || failed.WorkerID != "" {
+		t.Fatalf("actor after fail = %+v", failed)
+	}
+}

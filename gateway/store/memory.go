@@ -28,6 +28,11 @@ type Memory struct {
 	skillVersions   map[string][]contracts.SkillVersion
 	usage           []contracts.UsageRecord
 	audit           []contracts.AuditEntry
+	actors          map[string]contracts.Actor
+	actorBySession  map[string]string
+	workers         map[string]Worker
+	actorSnapshots  map[string]ActorSnapshot
+	goldenSnapshots map[string]GoldenSnapshot
 }
 
 func NewMemory() *Memory {
@@ -45,6 +50,11 @@ func NewMemory() *Memory {
 		agents:          map[string]contracts.Agent{},
 		skills:          map[string]contracts.Skill{},
 		skillVersions:   map[string][]contracts.SkillVersion{},
+		actors:          map[string]contracts.Actor{},
+		actorBySession:  map[string]string{},
+		workers:         map[string]Worker{},
+		actorSnapshots:  map[string]ActorSnapshot{},
+		goldenSnapshots: map[string]GoldenSnapshot{},
 	}
 }
 
@@ -1379,4 +1389,660 @@ func (m *Memory) LookupSessionTenant(_ context.Context, sessionID string) (strin
 
 func (m *Memory) AcquireLeaderLock(_ context.Context, name string) (func(), bool, error) {
 	return func() {}, true, nil
+}
+
+func cloneActorTime(t *time.Time) *time.Time {
+	if t == nil {
+		return nil
+	}
+	v := *t
+	return &v
+}
+
+func (m *Memory) CreateActor(_ context.Context, a contracts.Actor) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k := key(a.TenantID, a.ID)
+	if _, ok := m.actors[k]; ok {
+		return ErrConflict
+	}
+	sk := key(a.TenantID, a.SessionID)
+	if _, ok := m.actorBySession[sk]; ok {
+		return ErrConflict
+	}
+	now := time.Now().UTC()
+	if a.CreatedAt.IsZero() {
+		a.CreatedAt = now
+	}
+	if a.UpdatedAt.IsZero() {
+		a.UpdatedAt = a.CreatedAt
+	}
+	if a.Status == "" {
+		a.Status = contracts.ActorSuspended
+	}
+	if a.Fidelity == "" {
+		a.Fidelity = contracts.FidelityRootfs
+	}
+	if a.RuntimeClass == "" {
+		a.RuntimeClass = contracts.RuntimeClassRunc
+	}
+	a.IdleSince = cloneActorTime(a.IdleSince)
+	a.SuspendedAt = cloneActorTime(a.SuspendedAt)
+	m.actors[k] = a
+	m.actorBySession[sk] = a.ID
+	return nil
+}
+
+func (m *Memory) GetActor(_ context.Context, tenantID, actorID string) (contracts.Actor, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	a, ok := m.actors[key(tenantID, actorID)]
+	if !ok {
+		return contracts.Actor{}, ErrNotFound
+	}
+	return a, nil
+}
+
+func (m *Memory) GetActorBySession(_ context.Context, tenantID, sessionID string) (contracts.Actor, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	id, ok := m.actorBySession[key(tenantID, sessionID)]
+	if !ok {
+		return contracts.Actor{}, ErrNotFound
+	}
+	a, ok := m.actors[key(tenantID, id)]
+	if !ok {
+		return contracts.Actor{}, ErrNotFound
+	}
+	return a, nil
+}
+
+func (m *Memory) UpdateActorState(_ context.Context, tenantID, actorID string, status contracts.ActorStatus, workerID, workspaceID string, idleSince, suspendedAt *time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k := key(tenantID, actorID)
+	a, ok := m.actors[k]
+	if !ok {
+		return ErrNotFound
+	}
+	a.Status = status
+	a.WorkerID = workerID
+	if workspaceID != "" {
+		a.WorkspaceID = workspaceID
+	}
+	a.IdleSince = cloneActorTime(idleSince)
+	a.SuspendedAt = cloneActorTime(suspendedAt)
+	a.UpdatedAt = time.Now().UTC()
+	m.actors[k] = a
+	return nil
+}
+
+func (m *Memory) CASBeginResume(_ context.Context, tenantID, actorID, expectWorkerID string) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k := key(tenantID, actorID)
+	a, ok := m.actors[k]
+	if !ok {
+		return false, ErrNotFound
+	}
+	if expectWorkerID != "" {
+		if a.Status != contracts.ActorRunning || a.WorkerID != expectWorkerID || a.IdleSince == nil {
+			return false, nil
+		}
+	} else if a.Status != contracts.ActorSuspended && a.Status != contracts.ActorFailed {
+		return false, nil
+	}
+	a.Status = contracts.ActorResuming
+	a.IdleSince = nil
+	a.UpdatedAt = time.Now().UTC()
+	m.actors[k] = a
+	return true, nil
+}
+
+func (m *Memory) CASBeginSuspend(_ context.Context, tenantID, actorID, expectWorkerID string, expectIdleSince *time.Time) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k := key(tenantID, actorID)
+	a, ok := m.actors[k]
+	if !ok {
+		return false, ErrNotFound
+	}
+	if expectIdleSince != nil {
+		if a.Status != contracts.ActorRunning || a.IdleSince == nil || !a.IdleSince.Equal(*expectIdleSince) {
+			return false, nil
+		}
+	} else {
+		if a.Status != contracts.ActorRunning && a.Status != contracts.ActorResuming {
+			return false, nil
+		}
+		if expectWorkerID != "" && a.WorkerID != expectWorkerID {
+			return false, nil
+		}
+	}
+	a.Status = contracts.ActorSuspending
+	a.UpdatedAt = time.Now().UTC()
+	m.actors[k] = a
+	return true, nil
+}
+
+func (m *Memory) MarkActorIdle(_ context.Context, tenantID, actorID, workerID, workspaceID string, idleSince time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k := key(tenantID, actorID)
+	a, ok := m.actors[k]
+	if !ok {
+		return ErrNotFound
+	}
+	a.Status = contracts.ActorRunning
+	a.WorkerID = workerID
+	if workspaceID != "" {
+		a.WorkspaceID = workspaceID
+	}
+	v := idleSince
+	a.IdleSince = &v
+	a.SuspendedAt = nil
+	a.UpdatedAt = time.Now().UTC()
+	m.actors[k] = a
+	return nil
+}
+
+func (m *Memory) MarkActorSuspended(_ context.Context, tenantID, actorID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k := key(tenantID, actorID)
+	a, ok := m.actors[k]
+	if !ok {
+		return ErrNotFound
+	}
+	now := time.Now().UTC()
+	a.Status = contracts.ActorSuspended
+	a.WorkerID = ""
+	a.IdleSince = nil
+	a.SuspendedAt = &now
+	a.UpdatedAt = now
+	m.actors[k] = a
+	return nil
+}
+
+func (m *Memory) MarkActorFailed(_ context.Context, tenantID, actorID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k := key(tenantID, actorID)
+	a, ok := m.actors[k]
+	if !ok {
+		return ErrNotFound
+	}
+	a.Status = contracts.ActorFailed
+	a.WorkerID = ""
+	a.IdleSince = nil
+	a.UpdatedAt = time.Now().UTC()
+	m.actors[k] = a
+	return nil
+}
+
+func (m *Memory) ListIdleActors(_ context.Context, before time.Time) ([]contracts.Actor, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var out []contracts.Actor
+	for _, a := range m.actors {
+		if a.Status == contracts.ActorRunning && a.IdleSince != nil && !a.IdleSince.After(before) {
+			out = append(out, a)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].IdleSince.Before(*out[j].IdleSince) })
+	return out, nil
+}
+
+func (m *Memory) ListStaleActors(_ context.Context, before time.Time) ([]contracts.Actor, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var out []contracts.Actor
+	for _, a := range m.actors {
+		if (a.Status == contracts.ActorResuming || a.Status == contracts.ActorSuspending) && a.UpdatedAt.Before(before) {
+			out = append(out, a)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].UpdatedAt.Before(out[j].UpdatedAt) })
+	return out, nil
+}
+
+func (m *Memory) ListStaleActorsByStatus(_ context.Context, status contracts.ActorStatus, before time.Time) ([]contracts.Actor, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var out []contracts.Actor
+	for _, a := range m.actors {
+		if a.Status == status && a.UpdatedAt.Before(before) {
+			out = append(out, a)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].UpdatedAt.Before(out[j].UpdatedAt) })
+	if len(out) > 100 {
+		out = out[:100]
+	}
+	return out, nil
+}
+
+func (m *Memory) BackfillLegacyActorRuntimeClass(_ context.Context, runtimeClass string) (int64, error) {
+	if runtimeClass == "" {
+		return 0, nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var n int64
+	for k, a := range m.actors {
+		if a.RuntimeClass == contracts.RuntimeClassRunc {
+			a.RuntimeClass = runtimeClass
+			a.UpdatedAt = time.Now().UTC()
+			m.actors[k] = a
+			n++
+		}
+	}
+	return n, nil
+}
+
+func (m *Memory) UpdateActorRuntime(_ context.Context, tenantID, actorID, runtimeClass, fidelity string, cfg contracts.SandboxConfig, invalidateSnapshot bool) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k := key(tenantID, actorID)
+	a, ok := m.actors[k]
+	if !ok {
+		return ErrNotFound
+	}
+	a.RuntimeClass = runtimeClass
+	a.Fidelity = fidelity
+	a.RuntimeConfig = cfg
+	if invalidateSnapshot {
+		if old := a.LastSnapshotID; old != "" {
+			sk := key(tenantID, old)
+			if snap, ok := m.actorSnapshots[sk]; ok && (snap.Status == SnapshotStatusReady || snap.Status == SnapshotStatusCreating) {
+				snap.Status = SnapshotStatusInvalidated
+				snap.UpdatedAt = time.Now().UTC()
+				m.actorSnapshots[sk] = snap
+			}
+		}
+		a.LastSnapshotID = ""
+		a.LastSnapshotFidelity = ""
+		a.LastWorkspaceVersion = 0
+	}
+	a.UpdatedAt = time.Now().UTC()
+	m.actors[k] = a
+	return nil
+}
+
+func (m *Memory) ListCreatingActorSnapshots(_ context.Context, before time.Time) ([]ActorSnapshot, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var out []ActorSnapshot
+	for _, s := range m.actorSnapshots {
+		if s.Status == SnapshotStatusCreating && s.UpdatedAt.Before(before) {
+			out = append(out, s)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.Before(out[j].CreatedAt)
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out, nil
+}
+
+func (m *Memory) ListAllActorSnapshots(_ context.Context) ([]ActorSnapshot, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]ActorSnapshot, 0, len(m.actorSnapshots))
+	for _, s := range m.actorSnapshots {
+		out = append(out, s)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.Before(out[j].CreatedAt)
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out, nil
+}
+
+func (m *Memory) MarkActorSuspendedWithSnapshot(_ context.Context, tenantID, actorID, snapshotID, fidelity string, wsVersion int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k := key(tenantID, actorID)
+	a, ok := m.actors[k]
+	if !ok {
+		return ErrNotFound
+	}
+	now := time.Now().UTC()
+	a.Status = contracts.ActorSuspended
+	a.WorkerID = ""
+	a.IdleSince = nil
+	a.SuspendedAt = &now
+	a.LastSnapshotID = snapshotID
+	a.LastSnapshotFidelity = fidelity
+	a.LastWorkspaceVersion = wsVersion
+	a.UpdatedAt = now
+	m.actors[k] = a
+	return nil
+}
+
+func (m *Memory) CreateWorker(_ context.Context, w Worker) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if w.ID == "" {
+		w.ID = NewID()
+	}
+	k := key(w.TenantID, w.ID)
+	if _, ok := m.workers[k]; ok {
+		return ErrConflict
+	}
+	if w.Status == "" {
+		w.Status = WorkerStatusActive
+	}
+	if w.RuntimeClass == "" {
+		w.RuntimeClass = contracts.RuntimeClassRunc
+	}
+	if w.RuntimeMode == "" {
+		w.RuntimeMode = RuntimeModeNative
+	}
+	if w.Status == WorkerStatusActive && w.ActorID != "" {
+		for _, existing := range m.workers {
+			if existing.TenantID == w.TenantID && existing.ActorID == w.ActorID && existing.Status == WorkerStatusActive {
+				return ErrConflict
+			}
+		}
+	}
+	now := time.Now().UTC()
+	if w.CreatedAt.IsZero() {
+		w.CreatedAt = now
+	}
+	if w.UpdatedAt.IsZero() {
+		w.UpdatedAt = w.CreatedAt
+	}
+	w.AssignedAt = cloneActorTime(w.AssignedAt)
+	w.ClaimExpiresAt = cloneActorTime(w.ClaimExpiresAt)
+	w.ExpiresAt = cloneActorTime(w.ExpiresAt)
+	w.ReleasedAt = cloneActorTime(w.ReleasedAt)
+	m.workers[k] = w
+	return nil
+}
+
+func (m *Memory) GetWorker(_ context.Context, tenantID, workerID string) (Worker, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	w, ok := m.workers[key(tenantID, workerID)]
+	if !ok {
+		return Worker{}, ErrNotFound
+	}
+	return w, nil
+}
+
+func (m *Memory) GetActiveWorkerForActor(_ context.Context, tenantID, actorID string) (Worker, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, w := range m.workers {
+		if w.TenantID == tenantID && w.ActorID == actorID && w.Status == WorkerStatusActive {
+			return w, nil
+		}
+	}
+	return Worker{}, ErrNotFound
+}
+
+func (m *Memory) UpdateWorker(_ context.Context, tenantID, workerID, sandboxName, podName, podFQDN string, claimExpiresAt, assignedAt *time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k := key(tenantID, workerID)
+	w, ok := m.workers[k]
+	if !ok {
+		return ErrNotFound
+	}
+	if sandboxName != "" {
+		w.SandboxName = sandboxName
+	}
+	if podName != "" {
+		w.PodName = podName
+	}
+	if podFQDN != "" {
+		w.PodFQDN = podFQDN
+	}
+	if claimExpiresAt != nil {
+		w.ClaimExpiresAt = cloneActorTime(claimExpiresAt)
+	}
+	if assignedAt != nil {
+		w.AssignedAt = cloneActorTime(assignedAt)
+	}
+	w.UpdatedAt = time.Now().UTC()
+	m.workers[k] = w
+	return nil
+}
+
+func (m *Memory) UpdateWorkerLease(_ context.Context, tenantID, workerID string, expiresAt time.Time, fencingToken int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k := key(tenantID, workerID)
+	w, ok := m.workers[k]
+	if !ok {
+		return ErrNotFound
+	}
+	exp := expiresAt
+	w.ExpiresAt = &exp
+	if fencingToken > w.FencingToken {
+		w.FencingToken = fencingToken
+	}
+	w.UpdatedAt = time.Now().UTC()
+	m.workers[k] = w
+	return nil
+}
+
+func (m *Memory) UpdateWorkerHydratedWorkspace(_ context.Context, tenantID, workerID string, wsVersion int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k := key(tenantID, workerID)
+	w, ok := m.workers[k]
+	if !ok {
+		return ErrNotFound
+	}
+	w.HydratedWorkspaceVersion = wsVersion
+	w.UpdatedAt = time.Now().UTC()
+	m.workers[k] = w
+	return nil
+}
+
+func (m *Memory) ReleaseWorker(_ context.Context, tenantID, workerID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k := key(tenantID, workerID)
+	w, ok := m.workers[k]
+	if !ok {
+		return ErrNotFound
+	}
+	now := time.Now().UTC()
+	w.Status = WorkerStatusReleased
+	w.ReleasedAt = &now
+	w.UpdatedAt = now
+	m.workers[k] = w
+	return nil
+}
+
+func (m *Memory) ListExpiredWorkers(_ context.Context, now time.Time) ([]Worker, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var out []Worker
+	for _, w := range m.workers {
+		if w.Status == WorkerStatusActive && w.ExpiresAt != nil && w.ExpiresAt.Before(now) {
+			out = append(out, w)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ExpiresAt.Before(*out[j].ExpiresAt) })
+	return out, nil
+}
+
+func (m *Memory) CreateActorSnapshot(_ context.Context, s ActorSnapshot) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if s.ID == "" {
+		s.ID = NewID()
+	}
+	k := key(s.TenantID, s.ID)
+	if _, ok := m.actorSnapshots[k]; ok {
+		return ErrConflict
+	}
+	now := time.Now().UTC()
+	if s.CreatedAt.IsZero() {
+		s.CreatedAt = now
+	}
+	if s.UpdatedAt.IsZero() {
+		s.UpdatedAt = s.CreatedAt
+	}
+	if s.Status == "" {
+		s.Status = SnapshotStatusCreating
+	}
+	if s.Arch == "" {
+		s.Arch = "amd64"
+	}
+	m.actorSnapshots[k] = s
+	return nil
+}
+
+func (m *Memory) GetActorSnapshot(_ context.Context, tenantID, snapshotID string) (ActorSnapshot, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	s, ok := m.actorSnapshots[key(tenantID, snapshotID)]
+	if !ok {
+		return ActorSnapshot{}, ErrNotFound
+	}
+	return s, nil
+}
+
+func (m *Memory) UpdateActorSnapshotStatus(_ context.Context, tenantID, snapshotID, status, manifestURI string, sizeBytes int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k := key(tenantID, snapshotID)
+	s, ok := m.actorSnapshots[k]
+	if !ok {
+		return ErrNotFound
+	}
+	if status != "" {
+		s.Status = status
+	}
+	if manifestURI != "" {
+		s.ManifestURI = manifestURI
+	}
+	if sizeBytes > 0 {
+		s.SizeBytes = sizeBytes
+	}
+	s.UpdatedAt = time.Now().UTC()
+	m.actorSnapshots[k] = s
+	return nil
+}
+
+func (m *Memory) ListActorSnapshots(_ context.Context, tenantID, actorID string, limit int) ([]ActorSnapshot, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if limit <= 0 {
+		limit = 50
+	}
+	var out []ActorSnapshot
+	for _, s := range m.actorSnapshots {
+		if s.TenantID == tenantID && s.ActorID == actorID {
+			out = append(out, s)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.After(out[j].CreatedAt)
+		}
+		return out[i].ID > out[j].ID
+	})
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+func (m *Memory) ListPrunableActorSnapshots(_ context.Context, keepPerActor int, staleBefore time.Time) ([]ActorSnapshot, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	all := make([]ActorSnapshot, 0, len(m.actorSnapshots))
+	for _, s := range m.actorSnapshots {
+		all = append(all, s)
+	}
+	protected := map[string]bool{}
+	for _, a := range m.actors {
+		if a.LastSnapshotID != "" {
+			protected[a.LastSnapshotID] = true
+		}
+	}
+	return prunableActorSnapshots(all, protected, keepPerActor, staleBefore), nil
+}
+
+func (m *Memory) CreateGoldenSnapshot(_ context.Context, g GoldenSnapshot) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if g.ID == "" {
+		g.ID = NewID()
+	}
+	k := key(g.TenantID, g.ID)
+	if _, ok := m.goldenSnapshots[k]; ok {
+		return ErrConflict
+	}
+	now := time.Now().UTC()
+	if g.CreatedAt.IsZero() {
+		g.CreatedAt = now
+	}
+	if g.UpdatedAt.IsZero() {
+		g.UpdatedAt = g.CreatedAt
+	}
+	if g.Status == "" {
+		g.Status = SnapshotStatusCreating
+	}
+	if g.Arch == "" {
+		g.Arch = "amd64"
+	}
+	m.goldenSnapshots[k] = g
+	return nil
+}
+
+func (m *Memory) GetGoldenSnapshot(_ context.Context, tenantID, goldenID string) (GoldenSnapshot, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	g, ok := m.goldenSnapshots[key(tenantID, goldenID)]
+	if !ok {
+		return GoldenSnapshot{}, ErrNotFound
+	}
+	return g, nil
+}
+
+func (m *Memory) UpdateGoldenSnapshotStatus(_ context.Context, tenantID, goldenID, status, manifestURI string, sizeBytes int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k := key(tenantID, goldenID)
+	g, ok := m.goldenSnapshots[k]
+	if !ok {
+		return ErrNotFound
+	}
+	if status != "" {
+		g.Status = status
+	}
+	if manifestURI != "" {
+		g.ManifestURI = manifestURI
+	}
+	if sizeBytes > 0 {
+		g.SizeBytes = sizeBytes
+	}
+	g.UpdatedAt = time.Now().UTC()
+	m.goldenSnapshots[k] = g
+	return nil
+}
+
+func (m *Memory) SetAgentGoldenSnapshot(_ context.Context, tenantID, agentID, goldenID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k := key(tenantID, agentID)
+	a, ok := m.agents[k]
+	if !ok {
+		return ErrNotFound
+	}
+	a.GoldenSnapshotID = goldenID
+	a.UpdatedAt = time.Now().UTC()
+	m.agents[k] = a
+	return nil
 }
