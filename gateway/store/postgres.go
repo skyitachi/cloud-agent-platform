@@ -1142,7 +1142,32 @@ func (p *Postgres) UpdateActorMetadata(ctx context.Context, tenantID, actorID, n
 }
 
 func (p *Postgres) DeleteActor(ctx context.Context, tenantID, actorID string) error {
-	tag, err := p.pool.Exec(ctx, `
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	// Clear the actor's own checkpoint pointer and prune its unreferenced
+	// per-actor snapshots before deleting the actor row; otherwise
+	// snapshots.actor_id ON DELETE SET NULL can collide on the legacy
+	// (session_id, kind, version) WHERE actor_id IS NULL unique index when
+	// multiple actors in one session are deleted.
+	if _, err := tx.Exec(ctx, `
+		UPDATE actors SET checkpoint_snapshot_id = NULL
+		WHERE tenant_id=$1 AND id=$2`, tenantID, actorID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM snapshots
+		WHERE tenant_id=$1 AND actor_id=$2
+		  AND id NOT IN (SELECT checkpoint_snapshot_id FROM session_versions WHERE checkpoint_snapshot_id IS NOT NULL)
+		  AND id NOT IN (SELECT workspace_snapshot_id FROM session_versions WHERE workspace_snapshot_id IS NOT NULL)
+		  AND id NOT IN (SELECT checkpoint_snapshot_id FROM actors WHERE checkpoint_snapshot_id IS NOT NULL AND id <> $2)`,
+		tenantID, actorID); err != nil {
+		return err
+	}
+	tag, err := tx.Exec(ctx, `
 		DELETE FROM actors WHERE tenant_id=$1 AND id=$2`, tenantID, actorID)
 	if err != nil {
 		return err
@@ -1150,7 +1175,7 @@ func (p *Postgres) DeleteActor(ctx context.Context, tenantID, actorID string) er
 	if tag.RowsAffected() == 0 {
 		return ErrNotFound
 	}
-	return nil
+	return tx.Commit(ctx)
 }
 
 func (p *Postgres) UpdateActorState(ctx context.Context, tenantID, actorID string, status contracts.ActorStatus, workerID, workspaceID string, idleSince, suspendedAt *time.Time) error {
