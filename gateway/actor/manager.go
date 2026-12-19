@@ -341,12 +341,37 @@ func (m *Manager) claimHolder(ctx context.Context, runtimeClass string) (*agents
 }
 
 // ResumeForTurn makes sure the session's actor has a live worker and returns
-// a ResumeResult describing how the sandbox was obtained.
+// a ResumeResult describing how the sandbox was obtained. It is the legacy
+// wrapper that resolves the session's primary actor.
 func (m *Manager) ResumeForTurn(ctx context.Context, sess contracts.Session, turnID, workspaceID string) (ResumeResult, error) {
+	return m.ResumeActorForTurn(ctx, sess, "", turnID, workspaceID)
+}
+
+// ResumeActorForTurn makes sure the target execution actor has a live worker.
+// When actorID is non-empty it resolves that explicit actor (which may be a
+// worker actor in the same session or a standalone actor with an empty
+// SessionID running on a backing session); otherwise it falls back to the
+// session's primary actor (lazily creating one for legacy sessions).
+func (m *Manager) ResumeActorForTurn(ctx context.Context, sess contracts.Session, actorID, turnID, workspaceID string) (ResumeResult, error) {
 	started := time.Now()
-	a, err := m.ensureActor(ctx, sess, turnID, workspaceID)
-	if err != nil {
-		return ResumeResult{}, err
+	requestedActorID := strings.TrimSpace(actorID)
+	var (
+		a   contracts.Actor
+		err error
+	)
+	if requestedActorID != "" {
+		a, err = m.store.GetActor(ctx, sess.TenantID, requestedActorID)
+		if err != nil {
+			return ResumeResult{}, err
+		}
+		if a.SessionID != "" && a.SessionID != sess.ID {
+			return ResumeResult{}, fmt.Errorf("actor %s belongs to session %s, not %s", a.ID, a.SessionID, sess.ID)
+		}
+	} else {
+		a, err = m.ensureActor(ctx, sess, turnID, workspaceID)
+		if err != nil {
+			return ResumeResult{}, err
+		}
 	}
 	lock := m.actorLock(a.ID)
 	lock.Lock()
@@ -539,10 +564,16 @@ func (m *Manager) ResumeForTurn(ctx context.Context, sess contracts.Session, tur
 		fidelity = m.pools.DefaultFidelity()
 	}
 	var expectedCP int64
-	if ver, verr := m.store.GetSessionVersion(ctx, sess.TenantID, sess.ID); verr == nil {
-		expectedCP = ver.CheckpointVersion
-	} else if !errors.Is(verr, store.ErrNotFound) {
-		return ResumeResult{}, verr
+	// Per-actor checkpoint versions are authoritative for non-primary actors.
+	// Only the primary actor (or a legacy actor resolved through the
+	// session-primary fallback) may inherit session_versions.checkpoint_version.
+	expectedCP = a.CheckpointVersion
+	if expectedCP == 0 && (a.IsPrimary || requestedActorID == "") {
+		if ver, verr := m.store.GetSessionVersion(ctx, sess.TenantID, sess.ID); verr == nil {
+			expectedCP = ver.CheckpointVersion
+		} else if !errors.Is(verr, store.ErrNotFound) {
+			return ResumeResult{}, verr
+		}
 	}
 
 	restoredFidelity := fidelity
@@ -600,7 +631,7 @@ func (m *Manager) ResumeForTurn(ctx context.Context, sess contracts.Session, tur
 					bootID := "rsb-" + store.NewID()[:16]
 					bootReq := rt.BootFreshRequest{
 						RuntimeSandboxID: bootID, RuntimeClass: rc, Fidelity: contracts.FidelityMemory,
-						TenantID: a.TenantID, ActorID: a.ID, SessionID: a.SessionID,
+						TenantID: a.TenantID, ActorID: a.ID, SessionID: sess.ID,
 						SandboxConfig: a.RuntimeConfig,
 						Holder:        rt.HolderPod{Namespace: m.cfg.Namespace, PodName: hinfo.Name, PodUID: hinfo.UID, PodIP: hinfo.IP, NodeName: hinfo.NodeName},
 						Env:           m.sandboxEnv(harness),
@@ -702,7 +733,7 @@ func (m *Manager) ResumeForTurn(ctx context.Context, sess contracts.Session, tur
 						restoreID := "rsb-" + store.NewID()[:16]
 						req := rt.RestoreRequest{
 							RuntimeSandboxID: restoreID, RuntimeClass: rc, Fidelity: contracts.FidelityMemory,
-							TenantID: a.TenantID, ActorID: a.ID, SessionID: a.SessionID,
+							TenantID: a.TenantID, ActorID: a.ID, SessionID: sess.ID,
 							SnapshotID: snapID, ManifestURI: manifestURI,
 							WorkspaceID: a.WorkspaceID, WorkspaceVersionAtCapture: wsAtCapture,
 							CheckpointVersionAtCapture: cpAtCapture,
@@ -991,12 +1022,18 @@ func (m *Manager) suspendActor(ctx context.Context, a contracts.Actor, wk store.
 		})
 	}
 	if eligible {
-		if wsVersion == 0 && cpVersion == 0 {
+		if wsVersion == 0 {
 			if ws, werr := m.store.GetWorkspace(ctx, a.TenantID, a.WorkspaceID); werr == nil {
 				wsVersion = ws.CurrentVersion
 			}
-			if ver, verr := m.store.GetSessionVersion(ctx, a.TenantID, a.SessionID); verr == nil {
-				cpVersion = ver.CheckpointVersion
+		}
+		if cpVersion == 0 {
+			if a.CheckpointVersion > 0 {
+				cpVersion = a.CheckpointVersion
+			} else if strings.TrimSpace(a.SessionID) != "" {
+				if ver, verr := m.store.GetSessionVersion(ctx, a.TenantID, a.SessionID); verr == nil {
+					cpVersion = ver.CheckpointVersion
+				}
 			}
 		}
 		m.publishEvent(ctx, a.TenantID, a.SessionID, "", contracts.EventActorCheckpointing, map[string]any{
@@ -1482,6 +1519,9 @@ func (m *Manager) ensureActor(ctx context.Context, sess contracts.Session, turnI
 		SessionID:     sess.ID,
 		AgentID:       sess.AgentID,
 		WorkspaceID:   workspaceID,
+		Name:          "primary",
+		Role:          "primary",
+		IsPrimary:     true,
 		Status:        contracts.ActorSuspended,
 		Fidelity:      fid,
 		RuntimeClass:  rc,
@@ -1512,6 +1552,12 @@ func (m *Manager) failActor(ctx context.Context, sess contracts.Session, a contr
 }
 
 func (m *Manager) publishEvent(ctx context.Context, tenantID, sessionID, turnID, kind string, data map[string]any) {
+	if strings.TrimSpace(sessionID) == "" {
+		// Standalone actors have no session of their own; lifecycle events are
+		// emitted on the run's backing session ID instead. Never try to append
+		// to an empty session ID.
+		return
+	}
 	raw, _ := json.Marshal(data)
 	ev := contracts.Event{
 		TenantID: tenantID, SessionID: sessionID, TurnID: turnID,

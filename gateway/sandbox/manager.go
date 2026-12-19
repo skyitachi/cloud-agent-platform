@@ -45,6 +45,15 @@ type ActorLifecycle interface {
 	AfterTurn(ctx context.Context, a contracts.Actor, w store.Worker, sb *agentsandbox.Sandbox, committed bool, committedWSVersion, committedCPVersion int64)
 }
 
+// actorByIDResumer is an optional capability implemented by
+// gateway/actor.Manager. When available the sandbox manager routes each turn
+// to its explicit execution actor instead of the session primary actor.
+// Keeping it optional preserves compatibility with legacy test fakes that only
+// implement ActorLifecycle.
+type actorByIDResumer interface {
+	ResumeActorForTurn(ctx context.Context, sess contracts.Session, actorID, turnID, workspaceID string) (actormanager.ResumeResult, error)
+}
+
 // SuspendWarmIdleActor delegates pre-PATCH warm-actor suspension to the actor
 // lifecycle manager so the live Holder sandbox and claim are properly released
 // (instead of the store-only fallback path).
@@ -135,6 +144,9 @@ type Manager struct {
 	runsMu sync.Mutex
 	runs   map[string]*activeRun
 
+	orchMu    sync.Mutex
+	orchLocks map[string]*sync.Mutex
+
 	warmMu      sync.Mutex
 	warm        map[string]*warmEntry
 	warmClosing bool
@@ -201,6 +213,7 @@ func newWithProvider(provider sandboxProvider, st store.Store, br broker.Broker,
 		tenantSems: map[string]chan struct{}{},
 		dispatched: map[string]bool{},
 		runs:       map[string]*activeRun{},
+		orchLocks:  map[string]*sync.Mutex{},
 		warm:       map[string]*warmEntry{},
 		httpClient: &http.Client{Transport: &http.Transport{
 			Proxy:                 nil,
@@ -443,27 +456,73 @@ func (m *Manager) runTurn(tenantID, sessionID, turnID string) {
 	}()
 	defer m.cleanupStagedUploads(tenantID, turnID)
 
-	if _, err := m.store.GetTurn(ctx, tenantID, turnID); err != nil {
+	turn, err := m.store.GetTurn(ctx, tenantID, turnID)
+	if err != nil {
 		log.Printf("[sandbox] turn %s: %v", turnID, err)
 		return
 	}
+	var (
+		orchAssistantText string
+		orchErrMsg        string
+	)
+	if strings.TrimSpace(turn.OrchestrationID) != "" {
+		defer func() {
+			sctx, scancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer scancel()
+			m.syncOrchestrationOnTurnEnd(sctx, tenantID, sessionID, turn, orchAssistantText, orchErrMsg)
+		}()
+	}
+	failRun := func(msg string) {
+		orchErrMsg = msg
+		m.fail(tenantID, sessionID, turnID, msg)
+	}
+
 	sess, err := m.store.GetSession(ctx, tenantID, sessionID)
 	if err != nil {
-		m.fail(tenantID, sessionID, turnID, "get session: "+err.Error())
+		failRun("get session: " + err.Error())
 		return
 	}
-	workspaceID := sess.WorkspaceID
+
+	// Resolve the explicit execution actor for this turn (falling back to the
+	// session's primary actor for legacy callers).
+	var execActor contracts.Actor
+	if id := strings.TrimSpace(turn.ExecutionActorID); id != "" {
+		a, aerr := m.store.GetActor(ctx, tenantID, id)
+		if aerr != nil {
+			failRun("resolve execution actor: " + aerr.Error())
+			return
+		}
+		if a.SessionID != "" && a.SessionID != sess.ID {
+			failRun(fmt.Sprintf("execution actor %s belongs to another session", id))
+			return
+		}
+		execActor = a
+	} else if m.store != nil {
+		if a, aerr := m.store.GetActorBySession(ctx, tenantID, sess.ID); aerr == nil {
+			execActor = a
+		} else if !errors.Is(aerr, store.ErrNotFound) {
+			log.Printf("[sandbox] turn %s resolve session actor: %v", turnID, aerr)
+		}
+	}
+
+	// Workspace resolution: the execution actor's own workspace wins; fall
+	// back to the session workspace and finally the tenant default workspace.
+	workspaceID := strings.TrimSpace(execActor.WorkspaceID)
 	if workspaceID == "" {
-		ws, err := m.store.EnsureDefaultWorkspace(ctx, tenantID, sess.OwnerID)
-		if err != nil {
-			m.fail(tenantID, sessionID, turnID, "ensure default workspace: "+err.Error())
+		workspaceID = strings.TrimSpace(sess.WorkspaceID)
+	}
+	if workspaceID == "" {
+		ws, werr := m.store.EnsureDefaultWorkspace(ctx, tenantID, sess.OwnerID)
+		if werr != nil {
+			failRun("ensure default workspace: " + werr.Error())
 			return
 		}
 		workspaceID = ws.ID
 		if err := m.store.SetSessionWorkspace(ctx, tenantID, sessionID, workspaceID); err != nil {
-			m.fail(tenantID, sessionID, turnID, "bind session workspace: "+err.Error())
+			failRun("bind session workspace: " + err.Error())
 			return
 		}
+		sess.WorkspaceID = workspaceID
 	}
 
 	// Serialize per workspace in-process, then apply global and per-tenant
@@ -491,7 +550,7 @@ func (m *Manager) runTurn(tenantID, sessionID, turnID string) {
 		dayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
 		if totals, err := m.store.UsageTotalsSince(ctx, tenantID, dayStart); err == nil &&
 			totals.InputTokens+totals.OutputTokens >= m.cfg.TenantDailyTokenLimit {
-			m.fail(tenantID, sessionID, turnID, "tenant daily token budget exceeded")
+			failRun("tenant daily token budget exceeded")
 			return
 		}
 	}
@@ -522,13 +581,13 @@ func (m *Manager) runTurn(tenantID, sessionID, turnID string) {
 				if t, gerr := m.store.GetTurn(context.Background(), tenantID, turnID); gerr == nil && t.Status == contracts.TurnCanceled {
 					return
 				}
-				m.fail(tenantID, sessionID, turnID, "timed out waiting for workspace lease")
+				failRun("timed out waiting for workspace lease")
 				return
 			case <-time.After(500 * time.Millisecond):
 				continue
 			}
 		}
-		m.fail(tenantID, sessionID, turnID, "acquire workspace lease: "+err.Error())
+		failRun("acquire workspace lease: " + err.Error())
 		return
 	}
 	heartbeatInterval := m.cfg.LeaseHeartbeat
@@ -552,7 +611,7 @@ func (m *Manager) runTurn(tenantID, sessionID, turnID string) {
 
 	started, err := m.store.MarkTurnRunning(ctx, tenantID, turnID)
 	if err != nil {
-		m.fail(tenantID, sessionID, turnID, "mark turn running: "+err.Error())
+		failRun("mark turn running: " + err.Error())
 		return
 	}
 	if !started {
@@ -560,11 +619,11 @@ func (m *Manager) runTurn(tenantID, sessionID, turnID string) {
 		return
 	}
 
-	resolved := m.agentConfig(ctx, sess)
+	resolved := m.agentConfig(ctx, sess, execActor)
 	harness, model := resolved.harness, resolved.model
-	expectedWS, expectedCP, err := m.restore(ctx, sess, workspaceID, turnID)
+	expectedWS, expectedCP, err := m.restore(ctx, sess, execActor, workspaceID, turnID)
 	if err != nil {
-		m.fail(tenantID, sessionID, turnID, "restore snapshot: "+err.Error())
+		failRun("restore snapshot: " + err.Error())
 		return
 	}
 
@@ -585,10 +644,14 @@ func (m *Manager) runTurn(tenantID, sessionID, turnID string) {
 		// Actor lifecycle owns sandbox claim/reuse/suspend. The legacy
 		// IDLE_WARM path below is only for non-actor manager configurations.
 		claimStart := time.Now()
-		resume, err = m.cfg.Actors.ResumeForTurn(ctx, sess, turnID, workspaceID)
+		if r, ok := m.cfg.Actors.(actorByIDResumer); ok {
+			resume, err = r.ResumeActorForTurn(ctx, sess, execActor.ID, turnID, workspaceID)
+		} else {
+			resume, err = m.cfg.Actors.ResumeForTurn(ctx, sess, turnID, workspaceID)
+		}
 		metrics.Observe("ccs_sandbox_claim_duration_seconds", "Sandbox claim latency in seconds", time.Since(claimStart).Seconds())
 		if err != nil {
-			m.fail(tenantID, sessionID, turnID, "claim sandbox: "+err.Error())
+			failRun("claim sandbox: " + err.Error())
 			return
 		}
 		sb = resume.Sandbox
@@ -632,7 +695,7 @@ func (m *Manager) runTurn(tenantID, sessionID, turnID string) {
 				agentsandbox.WithShutdownAfter(m.cfg.ClaimTTL))
 			metrics.Observe("ccs_sandbox_claim_duration_seconds", "Sandbox claim latency in seconds", time.Since(claimStart).Seconds())
 			if err != nil {
-				m.fail(tenantID, sessionID, turnID, "claim sandbox: "+err.Error())
+				failRun("claim sandbox: " + err.Error())
 				return
 			}
 			claimedAt = m.now()
@@ -656,30 +719,35 @@ func (m *Manager) runTurn(tenantID, sessionID, turnID string) {
 		m.setRuntimeURL(turnID, runtimeURL)
 	}
 
-	if err := m.hydrate(ctx, sb, sess, workspaceID, turnID, runtimeURL, hydrateOpts); err != nil {
-		m.fail(tenantID, sessionID, turnID, "restore snapshot: "+err.Error())
+	msgActorID := execActor.ID
+	if msgActorID == "" && actor.ID != "" {
+		msgActorID = actor.ID
+	}
+
+	if err := m.hydrate(ctx, sb, sess, execActor, workspaceID, turnID, runtimeURL, hydrateOpts); err != nil {
+		failRun("restore snapshot: " + err.Error())
 		return
 	}
 
-	req, err := m.turnRequest(ctx, tenantID, sessionID, turnID, resolved)
+	req, err := m.turnRequest(ctx, tenantID, sessionID, turnID, execActor, resolved)
 	if err != nil {
-		m.fail(tenantID, sessionID, turnID, "build turn request: "+err.Error())
+		failRun("build turn request: " + err.Error())
 		return
 	}
 	raw, err := json.Marshal(req)
 	if err != nil {
-		m.fail(tenantID, sessionID, turnID, "marshal turn request: "+err.Error())
+		failRun("marshal turn request: " + err.Error())
 		return
 	}
 
 	var outcome turnOutcome
 	if runtimeURL != "" {
-		outcome, err = m.streamTurn(ctx, runtimeURL, raw, tenantID, sessionID, turnID)
+		outcome, err = m.streamTurn(ctx, runtimeURL, raw, tenantID, sessionID, turnID, msgActorID)
 	} else {
 		// Fallback for non-service connectivity (local port-forward): write
 		// the request file and run curl inside the Pod.
 		if err := sb.Write(ctx, ".ccs-turn.json", raw, agentsandbox.WithTimeout(30*time.Second)); err != nil {
-			m.fail(tenantID, sessionID, turnID, "write turn request: "+err.Error())
+			failRun("write turn request: " + err.Error())
 			return
 		}
 		cmd := `curl -sS -N -X POST http://127.0.0.1:8888/v1/turns -H 'Content-Type: application/json' --data-binary @/workspace/.ccs-turn.json`
@@ -689,15 +757,21 @@ func (m *Manager) runTurn(tenantID, sessionID, turnID string) {
 		} else if res.ExitCode != 0 {
 			err = fmt.Errorf("runtime exit %d: %s", res.ExitCode, truncate(res.Stderr, 500))
 		} else {
-			outcome = m.consume(ctx, tenantID, sessionID, turnID, res.Stdout)
+			outcome = m.consume(ctx, tenantID, sessionID, turnID, res.Stdout, msgActorID)
 		}
+	}
+	if outcome.terminal == "done" {
+		orchAssistantText = outcome.text
+	}
+	if outcome.errMsg != "" {
+		orchErrMsg = outcome.errMsg
 	}
 	if ctx.Err() != nil || m.turnCanceled(context.Background(), tenantID, turnID) {
 		log.Printf("[sandbox] turn %s canceled during execution", turnID)
 		return
 	}
 	if err != nil {
-		m.fail(tenantID, sessionID, turnID, "run turn: "+err.Error())
+		failRun("run turn: " + err.Error())
 		return
 	}
 	if outcome.terminal != "done" {
@@ -709,6 +783,12 @@ func (m *Manager) runTurn(tenantID, sessionID, turnID string) {
 	}
 
 	actorID, fidelity := actor.ID, actor.Fidelity
+	if actorID == "" {
+		actorID = execActor.ID
+	}
+	if fidelity == "" {
+		fidelity = execActor.Fidelity
+	}
 	newWS, newCP := expectedWS, expectedCP
 	if m.cfg.Workspaces == nil && m.cfg.Snapshots == nil {
 		now := time.Now().UTC()
@@ -719,7 +799,7 @@ func (m *Manager) runTurn(tenantID, sessionID, turnID string) {
 	} else if m.cfg.Workspaces == nil {
 		if err := m.snapshotAndCommit(ctx, sb, tenantID, sessionID, turnID,
 			outcome.assistantMessageID, actorID, fidelity, expectedWS, expectedCP); err != nil {
-			m.fail(tenantID, sessionID, turnID, "snapshot: "+err.Error())
+			failRun("snapshot: " + err.Error())
 			return
 		}
 		newWS = expectedWS + 1
@@ -731,7 +811,7 @@ func (m *Manager) runTurn(tenantID, sessionID, turnID string) {
 		if err := m.workspaceCommit(ctx, sb, sess, workspaceID, turnID, runtimeURL,
 			outcome.assistantMessageID, outcome.nativeID, harness, model, outcome.usage,
 			actorID, fidelity, expectedWS, expectedCP, lease.FencingToken); err != nil {
-			m.fail(tenantID, sessionID, turnID, "snapshot: "+err.Error())
+			failRun("snapshot: " + err.Error())
 			return
 		}
 		newWS = expectedWS + 1
@@ -761,6 +841,154 @@ func (m *Manager) runTurn(tenantID, sessionID, turnID string) {
 	}
 }
 
+func (m *Manager) orchestrationLock(orchestrationID string) *sync.Mutex {
+	m.orchMu.Lock()
+	defer m.orchMu.Unlock()
+	if m.orchLocks == nil {
+		m.orchLocks = map[string]*sync.Mutex{}
+	}
+	l, ok := m.orchLocks[orchestrationID]
+	if !ok {
+		l = &sync.Mutex{}
+		m.orchLocks[orchestrationID] = l
+	}
+	return l
+}
+
+// syncOrchestrationOnTurnEnd propagates a turn's terminal state to its
+// orchestration task and finalizes the orchestration aggregate status once all
+// sibling tasks are terminal. A per-orchestration mutex plus a fresh re-read
+// keeps concurrent sibling completions safe and idempotent.
+func (m *Manager) syncOrchestrationOnTurnEnd(ctx context.Context, tenantID, sessionID string, turn contracts.Turn, assistantText, errMsg string) {
+	if m.store == nil || strings.TrimSpace(turn.OrchestrationID) == "" {
+		return
+	}
+	if ctx == nil || ctx.Err() != nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+	}
+	lock := m.orchestrationLock(turn.OrchestrationID)
+	lock.Lock()
+	defer lock.Unlock()
+
+	status := turn.Status
+	finishedAt := time.Now().UTC()
+	if fresh, err := m.store.GetTurn(ctx, tenantID, turn.ID); err == nil {
+		status = fresh.Status
+		if fresh.FinishedAt != nil {
+			finishedAt = *fresh.FinishedAt
+		}
+	}
+	if status != contracts.TurnDone && status != contracts.TurnFailed && status != contracts.TurnCanceled {
+		return
+	}
+
+	orch, err := m.store.GetOrchestration(ctx, tenantID, turn.OrchestrationID)
+	if err != nil {
+		log.Printf("[sandbox] orchestration %s: get: %v", turn.OrchestrationID, err)
+		return
+	}
+	var task *contracts.OrchestrationTask
+	for i := range orch.Tasks {
+		if orch.Tasks[i].TurnID == turn.ID {
+			task = &orch.Tasks[i]
+			break
+		}
+	}
+	if task == nil {
+		return
+	}
+	output := ""
+	taskErr := ""
+	switch status {
+	case contracts.TurnDone:
+		output = assistantText
+	case contracts.TurnFailed:
+		taskErr = errMsg
+	}
+	if err := m.store.UpdateOrchestrationTask(ctx, tenantID, task.ID, status, output, taskErr, &finishedAt); err != nil {
+		log.Printf("[sandbox] orchestration %s: update task %s: %v", orch.ID, task.ID, err)
+		return
+	}
+
+	orch, err = m.store.GetOrchestration(ctx, tenantID, turn.OrchestrationID)
+	if err != nil {
+		log.Printf("[sandbox] orchestration %s: reload: %v", turn.OrchestrationID, err)
+		return
+	}
+	if len(orch.Tasks) == 0 {
+		return
+	}
+	doneCount, failedCount, canceledCount := 0, 0, 0
+	allTerminal := true
+	for _, t := range orch.Tasks {
+		switch t.Status {
+		case contracts.TurnDone:
+			doneCount++
+		case contracts.TurnFailed:
+			failedCount++
+		case contracts.TurnCanceled:
+			canceledCount++
+		default:
+			allTerminal = false
+		}
+	}
+	if !allTerminal {
+		return
+	}
+	var agg contracts.OrchestrationStatus
+	switch {
+	case doneCount == len(orch.Tasks):
+		agg = contracts.OrchestrationCompleted
+	case canceledCount == len(orch.Tasks):
+		agg = contracts.OrchestrationCanceled
+	case doneCount == 0 && failedCount > 0:
+		agg = contracts.OrchestrationFailed
+	case doneCount > 0 && (failedCount > 0 || canceledCount > 0):
+		agg = contracts.OrchestrationPartialFailed
+	default:
+		agg = contracts.OrchestrationFailed
+	}
+	// Only finalize once; a repeated call for an already-terminal orchestration
+	// must not emit duplicate events.
+	if orch.Status != contracts.OrchestrationRunning && orch.Status != "" {
+		return
+	}
+	finished := finishedAt
+	if err := m.store.UpdateOrchestrationStatus(ctx, tenantID, orch.ID, agg, &finished); err != nil {
+		log.Printf("[sandbox] orchestration %s: update status: %v", orch.ID, err)
+		return
+	}
+	if strings.TrimSpace(orch.SessionID) == "" {
+		return
+	}
+	kind := contracts.EventOrchestrationDone
+	if agg == contracts.OrchestrationCanceled {
+		kind = contracts.EventOrchestrationCanceled
+	}
+	payload, _ := json.Marshal(map[string]any{
+		"orchestration_id": orch.ID,
+		"status":           string(agg),
+		"tasks":            len(orch.Tasks),
+		"done":             doneCount,
+		"failed":           failedCount,
+		"canceled":         canceledCount,
+	})
+	ev := contracts.Event{
+		TenantID: tenantID, SessionID: orch.SessionID, Kind: kind, Data: payload, At: time.Now().UTC(),
+	}
+	if stored, aerr := m.store.AppendSessionEvent(ctx, ev); aerr != nil {
+		log.Printf("[sandbox] orchestration %s: append %s: %v", orch.ID, kind, aerr)
+		return
+	} else {
+		ev.Seq = stored.Seq
+		if m.broker != nil {
+			_ = m.broker.Publish(ctx, orch.SessionID, ev)
+		}
+	}
+}
+
 type resolvedAgent struct {
 	harness      string
 	model        string
@@ -768,12 +996,17 @@ type resolvedAgent struct {
 	policy       contracts.Policy
 }
 
-// agentConfig resolves the session agent's harness, model, system prompt and
-// policy, falling back to gateway defaults when the agent row is missing.
-func (m *Manager) agentConfig(ctx context.Context, sess contracts.Session) resolvedAgent {
+// agentConfig resolves the execution actor's agent harness, model, system
+// prompt and policy, falling back to the session agent and then gateway
+// defaults when the agent row is missing.
+func (m *Manager) agentConfig(ctx context.Context, sess contracts.Session, actor contracts.Actor) resolvedAgent {
 	cfg := resolvedAgent{harness: m.cfg.Harness, model: m.cfg.Model}
-	if sess.AgentID != "" {
-		if a, err := m.store.GetAgent(ctx, sess.TenantID, sess.AgentID); err == nil {
+	agentID := strings.TrimSpace(actor.AgentID)
+	if agentID == "" {
+		agentID = sess.AgentID
+	}
+	if agentID != "" {
+		if a, err := m.store.GetAgent(ctx, sess.TenantID, agentID); err == nil {
 			if strings.TrimSpace(a.HarnessType) != "" {
 				cfg.harness = a.HarnessType
 			}
@@ -790,7 +1023,7 @@ func (m *Manager) agentConfig(ctx context.Context, sess contracts.Session) resol
 	return cfg
 }
 
-func (m *Manager) turnRequest(ctx context.Context, tenantID, sessionID, turnID string, cfg resolvedAgent) (contracts.TurnRequest, error) {
+func (m *Manager) turnRequest(ctx context.Context, tenantID, sessionID, turnID string, actor contracts.Actor, cfg resolvedAgent) (contracts.TurnRequest, error) {
 	msgs, err := m.store.ListMessages(ctx, tenantID, sessionID, 200)
 	if err != nil {
 		return contracts.TurnRequest{}, err
@@ -801,6 +1034,17 @@ func (m *Manager) turnRequest(ctx context.Context, tenantID, sessionID, turnID s
 		if msg.TurnID == turnID {
 			input = msg
 			continue
+		}
+		if actor.ID != "" {
+			if !actor.IsPrimary {
+				// Specialist actors only see their own prior turns.
+				if msg.ExecutionActorID != actor.ID {
+					continue
+				}
+			} else if msg.ExecutionActorID != "" && msg.ExecutionActorID != actor.ID {
+				// Primary actor ignores sibling worker chatter.
+				continue
+			}
 		}
 		history = append(history, msg)
 	}
@@ -820,7 +1064,27 @@ func (m *Manager) turnRequest(ctx context.Context, tenantID, sessionID, turnID s
 		Model:        cfg.model,
 		MaxTurns:     30,
 	}
-	if ver, err := m.store.GetSessionVersion(ctx, tenantID, sessionID); err == nil &&
+	if actor.ID != "" {
+		nativeID := actor.NativeID
+		nativeHarness := actor.NativeHarness
+		headMessageID := ""
+		if actor.IsPrimary {
+			if ver, err := m.store.GetSessionVersion(ctx, tenantID, sessionID); err == nil {
+				headMessageID = ver.HeadMessageID
+				if nativeID == "" {
+					nativeID = ver.NativeID
+					nativeHarness = ver.NativeHarness
+				}
+			}
+		}
+		if nativeID != "" && (nativeHarness == "" || nativeHarness == cfg.harness) {
+			req.Resume = &contracts.ResumeState{
+				HarnessType:   cfg.harness,
+				NativeID:      nativeID,
+				HeadMessageID: headMessageID,
+			}
+		}
+	} else if ver, err := m.store.GetSessionVersion(ctx, tenantID, sessionID); err == nil &&
 		ver.NativeID != "" && (ver.NativeHarness == "" || ver.NativeHarness == cfg.harness) {
 		req.Resume = &contracts.ResumeState{
 			HarnessType:   cfg.harness,
@@ -859,19 +1123,27 @@ func (m *Manager) turnRequest(ctx context.Context, tenantID, sessionID, turnID s
 
 // restore computes the versions this turn must advance from. Actual file
 // hydration happens after the Pod is claimed (hydrate).
-func (m *Manager) restore(ctx context.Context, sess contracts.Session, workspaceID, turnID string) (int64, int64, error) {
+func (m *Manager) restore(ctx context.Context, sess contracts.Session, actor contracts.Actor, workspaceID, turnID string) (int64, int64, error) {
 	var expectedCP int64
-	ver, err := m.store.GetSessionVersion(ctx, sess.TenantID, sess.ID)
-	if err == nil {
+	needSessionVersion := actor.ID == "" || actor.IsPrimary || m.cfg.Workspaces == nil
+	var ver store.SessionVersion
+	var verErr error
+	if needSessionVersion {
+		ver, verErr = m.store.GetSessionVersion(ctx, sess.TenantID, sess.ID)
+		if verErr != nil && !errors.Is(verErr, store.ErrNotFound) {
+			return 0, 0, verErr
+		}
+	}
+	if actor.ID != "" && (!actor.IsPrimary || actor.CheckpointVersion > 0) {
+		expectedCP = actor.CheckpointVersion
+	} else if verErr == nil {
 		expectedCP = ver.CheckpointVersion
-	} else if !errors.Is(err, store.ErrNotFound) {
-		return 0, 0, err
 	}
 	if m.cfg.Workspaces == nil {
-		if err == nil {
+		if verErr == nil {
 			return ver.WorkspaceVersion, expectedCP, nil
 		}
-		return 0, 0, nil
+		return 0, expectedCP, nil
 	}
 	ws, err := m.store.GetWorkspace(ctx, sess.TenantID, workspaceID)
 	if err != nil {
@@ -880,7 +1152,7 @@ func (m *Manager) restore(ctx context.Context, sess contracts.Session, workspace
 	return ws.CurrentVersion, expectedCP, nil
 }
 
-func (m *Manager) hydrate(ctx context.Context, sb sandboxHandle, sess contracts.Session, workspaceID, turnID, runtimeURL string, opts hydrateOptions) error {
+func (m *Manager) hydrate(ctx context.Context, sb sandboxHandle, sess contracts.Session, actor contracts.Actor, workspaceID, turnID, runtimeURL string, opts hydrateOptions) error {
 	if m.cfg.Snapshots == nil && m.cfg.Workspaces == nil {
 		return nil
 	}
@@ -889,11 +1161,24 @@ func (m *Manager) hydrate(ctx context.Context, sb sandboxHandle, sess contracts.
 	}
 	needExtract := opts.cleanAgentHome
 
-	// Session checkpoint (/agent-home): still the legacy per-session tarball.
+	// Session/actor checkpoint (/agent-home).
 	if !opts.skipCheckpoint && m.cfg.Snapshots != nil {
-		ver, err := m.store.GetSessionVersion(ctx, sess.TenantID, sess.ID)
-		if err == nil && ver.CheckpointSnapshotID != "" {
-			s, err := m.store.GetSnapshot(ctx, sess.TenantID, ver.CheckpointSnapshotID)
+		checkpointSnapID := ""
+		if actor.ID != "" {
+			checkpointSnapID = actor.CheckpointSnapshotID
+			// Only the primary actor may inherit the legacy per-session checkpoint.
+			// Never hydrate the primary actor's /agent-home into a fresh
+			// non-primary actor.
+			if checkpointSnapID == "" && actor.IsPrimary {
+				if ver, err := m.store.GetSessionVersion(ctx, sess.TenantID, sess.ID); err == nil {
+					checkpointSnapID = ver.CheckpointSnapshotID
+				}
+			}
+		} else if ver, err := m.store.GetSessionVersion(ctx, sess.TenantID, sess.ID); err == nil {
+			checkpointSnapID = ver.CheckpointSnapshotID
+		}
+		if checkpointSnapID != "" {
+			s, err := m.store.GetSnapshot(ctx, sess.TenantID, checkpointSnapID)
 			if err != nil {
 				return err
 			}
@@ -1192,6 +1477,9 @@ func (m *Manager) workspaceCommit(ctx context.Context, sb sandboxHandle, sess co
 		}
 		stamp := time.Now().UTC().Format("20060102T150405.000000000Z")
 		key := fmt.Sprintf("tenants/%s/sessions/%s/checkpoints/%s/%s.tgz", sess.TenantID, sess.ID, harness, stamp)
+		if actorID != "" {
+			key = fmt.Sprintf("tenants/%s/sessions/%s/checkpoints/%s/%s/%s.tgz", sess.TenantID, sess.ID, harness, actorID, stamp)
+		}
 		pr, pw := io.Pipe()
 		type uploadResult struct {
 			uri string
@@ -1230,6 +1518,7 @@ func (m *Manager) workspaceCommit(ctx context.Context, sb sandboxHandle, sess co
 		TenantID:                  sess.TenantID,
 		SessionID:                 sess.ID,
 		TurnID:                    turnID,
+		ExecutionActorID:          actorID,
 		Status:                    contracts.TurnDone,
 		FinishedAt:                &now,
 		CheckpointSnapshot:        checkpoint,
@@ -1405,19 +1694,23 @@ tar -czf .ccs-home.tgz -C /agent-home .`, agentsandbox.WithTimeout(2*time.Minute
 	if err != nil {
 		return fmt.Errorf("store workspace snapshot: %w", err)
 	}
-	homeURI, err := m.cfg.Snapshots.Put(ctx,
-		fmt.Sprintf("tenants/%s/sessions/%s/checkpoints/%s/%s.tgz", tenantID, sessionID, m.cfg.Harness, stamp), home)
+	homeKey := fmt.Sprintf("tenants/%s/sessions/%s/checkpoints/%s/%s.tgz", tenantID, sessionID, m.cfg.Harness, stamp)
+	if actorID != "" {
+		homeKey = fmt.Sprintf("tenants/%s/sessions/%s/checkpoints/%s/%s/%s.tgz", tenantID, sessionID, m.cfg.Harness, actorID, stamp)
+	}
+	homeURI, err := m.cfg.Snapshots.Put(ctx, homeKey, home)
 	if err != nil {
 		return fmt.Errorf("store checkpoint snapshot: %w", err)
 	}
 
 	now := time.Now().UTC()
 	return m.store.CommitTurn(ctx, store.TurnCommit{
-		TenantID:   tenantID,
-		SessionID:  sessionID,
-		TurnID:     turnID,
-		Status:     contracts.TurnDone,
-		FinishedAt: &now,
+		TenantID:         tenantID,
+		SessionID:        sessionID,
+		TurnID:           turnID,
+		ExecutionActorID: actorID,
+		Status:           contracts.TurnDone,
+		FinishedAt:       &now,
 		WorkspaceSnapshot: &store.Snapshot{
 			TenantID: tenantID, SessionID: sessionID, ActorID: actorID, Kind: "workspace", Fidelity: fidelity, S3URI: wsURI,
 		},
@@ -1443,6 +1736,7 @@ type eventData struct {
 type turnOutcome struct {
 	terminal           string
 	text               string
+	errMsg             string
 	assistantMessageID string
 	nativeID           string
 	usage              contracts.Usage
@@ -1450,6 +1744,7 @@ type turnOutcome struct {
 
 type turnAccumulator struct {
 	text     strings.Builder
+	errMsg   string
 	terminal string
 	nativeID string
 	usage    contracts.Usage
@@ -1474,6 +1769,10 @@ func (acc *turnAccumulator) handle(ev *contracts.Event) {
 		}
 	case contracts.EventTurnFailed:
 		acc.terminal = "failed"
+		acc.errMsg = d.Message
+		if acc.errMsg == "" {
+			acc.errMsg = "runtime reported turn failure"
+		}
 	case contracts.EventTurnCanceled:
 		acc.terminal = "canceled"
 	}
@@ -1491,7 +1790,7 @@ func (m *Manager) ingestEvent(ctx context.Context, tenantID, sessionID, turnID s
 	_ = m.broker.Publish(ctx, sessionID, ev)
 }
 
-func (m *Manager) streamTurn(ctx context.Context, baseURL string, raw []byte, tenantID, sessionID, turnID string) (turnOutcome, error) {
+func (m *Manager) streamTurn(ctx context.Context, baseURL string, raw []byte, tenantID, sessionID, turnID, execActorID string) (turnOutcome, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(baseURL, "/")+"/v1/turns", bytes.NewReader(raw))
 	if err != nil {
 		return turnOutcome{}, err
@@ -1527,10 +1826,10 @@ func (m *Manager) streamTurn(ctx context.Context, baseURL string, raw []byte, te
 			return turnOutcome{}, readErr
 		}
 	}
-	return m.finalizeOutcome(ctx, tenantID, sessionID, turnID, acc), nil
+	return m.finalizeOutcome(ctx, tenantID, sessionID, turnID, acc, execActorID), nil
 }
 
-func (m *Manager) consume(ctx context.Context, tenantID, sessionID, turnID, stdout string) turnOutcome {
+func (m *Manager) consume(ctx context.Context, tenantID, sessionID, turnID, stdout, execActorID string) turnOutcome {
 	acc := &turnAccumulator{}
 	for _, line := range strings.Split(stdout, "\n") {
 		line = strings.TrimSpace(line)
@@ -1544,14 +1843,15 @@ func (m *Manager) consume(ctx context.Context, tenantID, sessionID, turnID, stdo
 		}
 		m.ingestEvent(ctx, tenantID, sessionID, turnID, ev, acc)
 	}
-	return m.finalizeOutcome(ctx, tenantID, sessionID, turnID, acc)
+	return m.finalizeOutcome(ctx, tenantID, sessionID, turnID, acc, execActorID)
 }
 
-func (m *Manager) finalizeOutcome(ctx context.Context, tenantID, sessionID, turnID string, acc *turnAccumulator) turnOutcome {
+func (m *Manager) finalizeOutcome(ctx context.Context, tenantID, sessionID, turnID string, acc *turnAccumulator, execActorID string) turnOutcome {
 	now := time.Now().UTC()
 	out := turnOutcome{
 		terminal: acc.terminal,
 		text:     acc.text.String(),
+		errMsg:   acc.errMsg,
 		nativeID: acc.nativeID,
 		usage:    acc.usage,
 	}
@@ -1560,12 +1860,13 @@ func (m *Manager) finalizeOutcome(ctx context.Context, tenantID, sessionID, turn
 		if acc.text.Len() > 0 {
 			out.assistantMessageID = "msg_" + store.NewID()[:16]
 			if err := m.store.AppendMessage(ctx, contracts.Message{
-				ID:        out.assistantMessageID,
-				TenantID:  tenantID,
-				SessionID: sessionID,
-				TurnID:    turnID,
-				Role:      contracts.RoleAssistant,
-				Parts:     []contracts.Part{{Type: contracts.PartText, Text: acc.text.String()}},
+				ID:               out.assistantMessageID,
+				TenantID:         tenantID,
+				SessionID:        sessionID,
+				TurnID:           turnID,
+				ExecutionActorID: execActorID,
+				Role:             contracts.RoleAssistant,
+				Parts:            []contracts.Part{{Type: contracts.PartText, Text: acc.text.String()}},
 			}); err != nil {
 				log.Printf("[sandbox] turn %s append assistant message: %v", turnID, err)
 			}
@@ -1575,9 +1876,13 @@ func (m *Manager) finalizeOutcome(ctx context.Context, tenantID, sessionID, turn
 		_ = m.store.UpdateTurnStatus(ctx, tenantID, turnID, contracts.TurnCanceled, &now)
 	case "failed":
 		metrics.CounterAdd("ccs_turns_failed_total", "Turns failed", 1)
+		if out.errMsg == "" {
+			out.errMsg = "turn failed"
+		}
 		_ = m.store.UpdateTurnStatus(ctx, tenantID, turnID, contracts.TurnFailed, &now)
 	default:
-		m.fail(tenantID, sessionID, turnID, "runtime ended without a terminal event")
+		out.errMsg = "runtime ended without a terminal event"
+		m.fail(tenantID, sessionID, turnID, out.errMsg)
 		out.terminal = "failed"
 	}
 	return out
