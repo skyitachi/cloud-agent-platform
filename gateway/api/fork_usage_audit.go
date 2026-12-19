@@ -122,17 +122,25 @@ func (a *API) forkSession(w http.ResponseWriter, r *http.Request) {
 		SessionID:   sess.ID,
 		AgentID:     sess.AgentID,
 		WorkspaceID: sess.WorkspaceID,
+		Name:        "primary",
+		Role:        "primary",
+		IsPrimary:   true,
 		Status:      contracts.ActorSuspended,
 		CreatedAt:   now,
 		UpdatedAt:   now,
 	}
 	if srcActor, aerr := a.Store.GetActorBySession(r.Context(), p.TenantID, src.ID); aerr == nil {
+		forkActor.ParentActorID = srcActor.ID
 		forkActor.RuntimeClass = srcActor.RuntimeClass
 		forkActor.Fidelity = srcActor.Fidelity
 		forkActor.RuntimeConfig = srcActor.RuntimeConfig
 		forkActor.LastSnapshotID = srcActor.LastSnapshotID
 		forkActor.LastSnapshotFidelity = srcActor.LastSnapshotFidelity
 		forkActor.LastWorkspaceVersion = srcActor.LastWorkspaceVersion
+		forkActor.CheckpointSnapshotID = srcActor.CheckpointSnapshotID
+		forkActor.CheckpointVersion = srcActor.CheckpointVersion
+		forkActor.NativeID = srcActor.NativeID
+		forkActor.NativeHarness = srcActor.NativeHarness
 	} else if !errors.Is(aerr, store.ErrNotFound) {
 		writeErr(w, http.StatusInternalServerError, "get source actor: "+aerr.Error())
 		return
