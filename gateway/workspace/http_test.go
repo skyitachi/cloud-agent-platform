@@ -362,3 +362,74 @@ func TestInternalHandlerRejectsNonWorkspaceScope(t *testing.T) {
 		t.Fatalf("LLM token on workspace sync = %d, want 401", resp.StatusCode)
 	}
 }
+
+func TestInternalHandlerMultiActorForkedWorkspace(t *testing.T) {
+	ctx := context.Background()
+	st := store.NewMemory()
+	wsStore, err := NewLocal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	for _, ws := range []contracts.Workspace{
+		{ID: "ws_primary", TenantID: "tenant_1", OwnerID: "user_1", Name: "primary", Slug: "primary", Status: "active", QuotaBytes: 1 << 20, CreatedAt: now, UpdatedAt: now},
+		{ID: "ws_forked", TenantID: "tenant_1", OwnerID: "user_1", Name: "forked", Slug: "forked", Status: "active", QuotaBytes: 1 << 20, CreatedAt: now, UpdatedAt: now},
+	} {
+		if err := st.CreateWorkspace(ctx, ws); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.CreateSession(ctx, contracts.Session{
+		ID: "sess_multi", TenantID: "tenant_1", AgentID: "agent_1", OwnerID: "user_1",
+		WorkspaceID: "ws_primary", Status: contracts.SessionActive, CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateActor(ctx, contracts.Actor{
+		ID: "act_worker", TenantID: "tenant_1", SessionID: "sess_multi", AgentID: "agent_1",
+		WorkspaceID: "ws_forked", Status: contracts.ActorRunning, Fidelity: contracts.FidelityRootfs,
+		RuntimeClass: contracts.RuntimeClassGVisor, CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateTurn(ctx, contracts.Turn{
+		ID: "turn_worker", TenantID: "tenant_1", SessionID: "sess_multi", ActorID: "user_1",
+		ExecutionActorID: "act_worker", Status: contracts.TurnRunning, CreatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	issuer := llmproxy.NewIssuer([]byte("secret"))
+	token, err := issuer.Issue(llmproxy.Claims{
+		TenantID: "tenant_1", SessionID: "sess_multi", TurnID: "turn_worker", Scope: llmproxy.ScopeWorkspace,
+	}, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer((&InternalHandler{Store: wsStore, State: st, Issuer: issuer}).Handler())
+	defer srv.Close()
+
+	// Forked specialist actor's turn can sync its own forked workspace.
+	req, _ := http.NewRequest(http.MethodGet, srv.URL+"/internal/workspaces/ws_forked/manifest", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("forked workspace manifest = %d, want 200", resp.StatusCode)
+	}
+
+	// Same turn MUST NOT access the session's primary workspace (strict actor isolation).
+	req, _ = http.NewRequest(http.MethodGet, srv.URL+"/internal/workspaces/ws_primary/manifest", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("primary workspace manifest from forked actor = %d, want 403", resp.StatusCode)
+	}
+}

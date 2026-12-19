@@ -112,7 +112,17 @@ func (h *InternalHandler) authorize(w http.ResponseWriter, r *http.Request, work
 		http.Error(w, "session not found", http.StatusNotFound)
 		return a, false
 	}
-	if sess.WorkspaceID != workspaceID {
+	expectedWorkspaceID := sess.WorkspaceID
+	if strings.TrimSpace(claims.TurnID) != "" {
+		if turn, terr := h.State.GetTurn(r.Context(), claims.TenantID, claims.TurnID); terr == nil &&
+			turn.SessionID == sess.ID && strings.TrimSpace(turn.ExecutionActorID) != "" {
+			if act, aerr := h.State.GetActor(r.Context(), claims.TenantID, turn.ExecutionActorID); aerr == nil &&
+				strings.TrimSpace(act.WorkspaceID) != "" {
+				expectedWorkspaceID = act.WorkspaceID
+			}
+		}
+	}
+	if expectedWorkspaceID != workspaceID {
 		http.Error(w, "session does not belong to workspace", http.StatusForbidden)
 		return a, false
 	}
