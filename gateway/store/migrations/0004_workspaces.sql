@@ -117,10 +117,16 @@ BEGIN
             LIMIT 1;
         END IF;
         IF owner IS NOT NULL THEN
-            ws_id := 'ws_' || substr(md5(t.id), 1, 16);
-            INSERT INTO workspaces (id, tenant_id, owner_id, name, slug, status, quota_bytes)
-            VALUES (ws_id, t.id, owner, '默认工作区', 'default', 'active', 2147483648)
-            ON CONFLICT (id) DO NOTHING;
+            SELECT id INTO ws_id
+            FROM workspaces
+            WHERE tenant_id = t.id AND slug = 'default' AND status = 'active'
+            LIMIT 1;
+            IF ws_id IS NULL THEN
+                ws_id := 'ws_' || substr(md5(t.id), 1, 16);
+                INSERT INTO workspaces (id, tenant_id, owner_id, name, slug, status, quota_bytes)
+                VALUES (ws_id, t.id, owner, '默认工作区', 'default', 'active', 2147483648)
+                ON CONFLICT DO NOTHING;
+            END IF;
             UPDATE sessions
             SET workspace_id = ws_id
             WHERE tenant_id = t.id AND workspace_id IS NULL;
