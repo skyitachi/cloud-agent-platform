@@ -77,15 +77,23 @@ type Config struct {
 	// LeaseHeartbeat is the interval for renewing workspace leases.
 	LeaseHeartbeat time.Duration
 
+	// IdleTTL keeps a healthy sandbox Pod warm in IDLE_WARM state after a
+	// successful turn so consecutive turns on the same workspace/session skip
+	// Claim and redundant hydration. 0 disables warm reuse.
+	IdleTTL time.Duration
+	// MaxWarmPods caps the number of IDLE_WARM sandboxes held per gateway
+	// replica (LRU evicted when full). Defaults to MaxConcurrent (or 4).
+	MaxWarmPods int
+
 	// Model is sent to the runtime; empty uses the harness default.
 	Model string
 }
 
 type Manager struct {
-	client *agentsandbox.Client
-	store  store.Store
-	broker broker.Broker
-	cfg    Config
+	provider sandboxProvider
+	store    store.Store
+	broker   broker.Broker
+	cfg      Config
 
 	queueMu sync.Mutex
 	queues  map[string]chan struct{}
@@ -100,9 +108,15 @@ type Manager struct {
 	runsMu sync.Mutex
 	runs   map[string]*activeRun
 
+	warmMu      sync.Mutex
+	warm        map[string]*warmEntry
+	warmClosing bool
+
 	runWG sync.WaitGroup
 
 	httpClient *http.Client
+	syncClient *http.Client
+	clock      func() time.Time
 }
 
 type activeRun struct {
@@ -130,6 +144,14 @@ func (m *Manager) workspaceSem(workspaceID string) chan struct{} {
 }
 
 func New(client *agentsandbox.Client, st store.Store, br broker.Broker, cfg Config) *Manager {
+	var provider sandboxProvider
+	if client != nil {
+		provider = sdkProvider{client: client}
+	}
+	return newWithProvider(provider, st, br, cfg)
+}
+
+func newWithProvider(provider sandboxProvider, st store.Store, br broker.Broker, cfg Config) *Manager {
 	if cfg.Harness == "" {
 		cfg.Harness = "claude-agent-sdk"
 	}
@@ -142,18 +164,32 @@ func New(client *agentsandbox.Client, st store.Store, br broker.Broker, cfg Conf
 	if cfg.LLMTokenTTL <= 0 {
 		cfg.LLMTokenTTL = 15 * time.Minute
 	}
+	dialer := (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext
 	m := &Manager{
-		client: client, store: st, broker: br, cfg: cfg,
+		provider:   provider,
+		store:      st,
+		broker:     br,
+		cfg:        cfg,
 		queues:     map[string]chan struct{}{},
 		tenantSems: map[string]chan struct{}{},
 		dispatched: map[string]bool{},
 		runs:       map[string]*activeRun{},
+		warm:       map[string]*warmEntry{},
 		httpClient: &http.Client{Transport: &http.Transport{
 			Proxy:                 nil,
-			DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+			DialContext:           dialer,
 			MaxIdleConnsPerHost:   4,
 			IdleConnTimeout:       30 * time.Second,
 			ResponseHeaderTimeout: 60 * time.Second,
+		}},
+		// syncClient has no ResponseHeaderTimeout because large workspace
+		// hydrate/dehydrate calls complete I/O before writing HTTP headers;
+		// per-call context deadlines bound execution instead.
+		syncClient: &http.Client{Transport: &http.Transport{
+			Proxy:               nil,
+			DialContext:         dialer,
+			MaxIdleConnsPerHost: 4,
+			IdleConnTimeout:     30 * time.Second,
 		}},
 	}
 	if cfg.MaxConcurrent > 0 {
@@ -351,10 +387,13 @@ func (m *Manager) heartbeatLease(ctx context.Context, workspaceID string, fencin
 	}
 }
 
-func runtimeBaseURL(sb *agentsandbox.Sandbox) string {
+func runtimeBaseURL(sb sandboxHandle) string {
 	fqdn := strings.TrimSpace(sb.ServiceFQDN())
 	if fqdn == "" {
 		return ""
+	}
+	if strings.HasPrefix(fqdn, "http://") || strings.HasPrefix(fqdn, "https://") {
+		return strings.TrimRight(fqdn, "/")
 	}
 	return "http://" + strings.TrimRight(fqdn, "/") + ":8888"
 }
@@ -502,24 +541,59 @@ func (m *Manager) runTurn(tenantID, sessionID, turnID string) {
 		return
 	}
 
-	claimStart := time.Now()
-	sb, err := m.client.CreateSandbox(ctx, m.cfg.Pool, m.cfg.Namespace,
-		agentsandbox.WithShutdownAfter(m.cfg.ClaimTTL))
-	metrics.Observe("ccs_sandbox_claim_duration_seconds", "Sandbox claim latency in seconds", time.Since(claimStart).Seconds())
-	if err != nil {
-		m.fail(tenantID, sessionID, turnID, "claim sandbox: "+err.Error())
-		return
+	var (
+		sb          sandboxHandle
+		runtimeURL  string
+		claimedAt   time.Time
+		hydrateOpts hydrateOptions
+	)
+	if warm, hit := m.takeWarm(ctx, tenantID, workspaceID, harness); hit {
+		metrics.CounterAdd("ccs_sandbox_warm_hits_total", "Turns that reused an IDLE_WARM sandbox", 1)
+		sb = warm.sb
+		runtimeURL = warm.runtimeURL
+		claimedAt = warm.claimedAt
+		sameSession := warm.sessionID == sessionID
+		hydrateOpts = hydrateOptions{
+			// Skip workspace hydrate only when the workspace version matches
+			// and it's the same session (so cross-session .workspace/
+			// transcripts stay fresh when another session takes over).
+			skipWorkspace:  sameSession && warm.workspaceVersion == expectedWS,
+			skipCheckpoint: sameSession && warm.checkpointVersion == expectedCP,
+			cleanAgentHome: !(sameSession && warm.checkpointVersion == expectedCP),
+		}
+		if hydrateOpts.skipWorkspace {
+			metrics.CounterAdd("ccs_sandbox_warm_hydrate_skipped_total", "Turns that skipped workspace CAS hydrate via IDLE_WARM", 1)
+		}
+		if hydrateOpts.skipCheckpoint {
+			metrics.CounterAdd("ccs_sandbox_warm_checkpoint_skipped_total", "Turns that skipped /agent-home restore via IDLE_WARM", 1)
+		}
+		log.Printf("[sandbox] turn %s reused warm sandbox=%s pod=%s workspace=%s skipWS=%v skipCP=%v",
+			turnID, sb.SandboxName(), sb.PodName(), workspaceID, hydrateOpts.skipWorkspace, hydrateOpts.skipCheckpoint)
+	} else {
+		metrics.CounterAdd("ccs_sandbox_warm_misses_total", "Turns that claimed a fresh sandbox from the pool", 1)
+		claimStart := time.Now()
+		sb, err = m.provider.CreateSandbox(ctx, m.cfg.Pool, m.cfg.Namespace,
+			agentsandbox.WithShutdownAfter(m.cfg.ClaimTTL))
+		metrics.Observe("ccs_sandbox_claim_duration_seconds", "Sandbox claim latency in seconds", time.Since(claimStart).Seconds())
+		if err != nil {
+			m.fail(tenantID, sessionID, turnID, "claim sandbox: "+err.Error())
+			return
+		}
+		claimedAt = m.now()
+		runtimeURL = runtimeBaseURL(sb)
+		log.Printf("[sandbox] turn %s claimed sandbox=%s pod=%s workspace=%s", turnID, sb.SandboxName(), sb.PodName(), workspaceID)
 	}
-	defer m.release(sb)
-	runtimeURL := runtimeBaseURL(sb)
+	keepWarm := false
+	defer func() {
+		if !keepWarm {
+			m.release(sb)
+		}
+	}()
 	if runtimeURL != "" {
 		m.setRuntimeURL(turnID, runtimeURL)
 	}
-	log.Printf("[sandbox] turn %s claimed sandbox=%s pod=%s workspace=%s", turnID, sb.SandboxName(), sb.PodName(), workspaceID)
 
-	// Claiming comes after restore in the legacy flow because restore needed a
-	// sandbox handle; hydrate now happens right after the claim.
-	if err := m.hydrate(ctx, sb, sess, workspaceID, turnID, runtimeURL); err != nil {
+	if err := m.hydrate(ctx, sb, sess, workspaceID, turnID, runtimeURL, hydrateOpts); err != nil {
 		m.fail(tenantID, sessionID, turnID, "restore snapshot: "+err.Error())
 		return
 	}
@@ -571,22 +645,44 @@ func (m *Manager) runTurn(tenantID, sessionID, turnID string) {
 		return
 	}
 
+	newWS, newCP := expectedWS, expectedCP
 	if m.cfg.Workspaces == nil && m.cfg.Snapshots == nil {
 		now := time.Now().UTC()
 		_ = m.store.UpdateTurnStatus(ctx, tenantID, turnID, contracts.TurnDone, &now)
-		return
-	}
-	if m.cfg.Workspaces == nil {
+	} else if m.cfg.Workspaces == nil {
 		if err := m.snapshotAndCommit(ctx, sb, tenantID, sessionID, turnID,
 			outcome.assistantMessageID, expectedWS, expectedCP); err != nil {
 			m.fail(tenantID, sessionID, turnID, "snapshot: "+err.Error())
+			return
 		}
-		return
+		newWS = expectedWS + 1
+		newCP = expectedCP + 1
+	} else {
+		if err := m.workspaceCommit(ctx, sb, sess, workspaceID, turnID, runtimeURL,
+			outcome.assistantMessageID, outcome.nativeID, harness, model, outcome.usage,
+			expectedWS, expectedCP, lease.FencingToken); err != nil {
+			m.fail(tenantID, sessionID, turnID, "snapshot: "+err.Error())
+			return
+		}
+		newWS = expectedWS + 1
+		if m.cfg.Snapshots != nil {
+			newCP = expectedCP + 1
+		}
 	}
-	if err := m.workspaceCommit(ctx, sb, sess, workspaceID, turnID,
-		outcome.assistantMessageID, outcome.nativeID, harness, model, outcome.usage,
-		expectedWS, expectedCP, lease.FencingToken); err != nil {
-		m.fail(tenantID, sessionID, turnID, "snapshot: "+err.Error())
+
+	if m.cfg.IdleTTL > 0 && ctx.Err() == nil {
+		keepWarm = true
+		m.putWarm(&warmEntry{
+			sb:                sb,
+			runtimeURL:        runtimeURL,
+			tenantID:          tenantID,
+			workspaceID:       workspaceID,
+			sessionID:         sessionID,
+			harness:           harness,
+			workspaceVersion:  newWS,
+			checkpointVersion: newCP,
+			claimedAt:         claimedAt,
+		})
 	}
 }
 
@@ -709,12 +805,17 @@ func (m *Manager) restore(ctx context.Context, sess contracts.Session, workspace
 	return ws.CurrentVersion, expectedCP, nil
 }
 
-func (m *Manager) hydrate(ctx context.Context, sb *agentsandbox.Sandbox, sess contracts.Session, workspaceID, turnID, runtimeURL string) error {
+func (m *Manager) hydrate(ctx context.Context, sb sandboxHandle, sess contracts.Session, workspaceID, turnID, runtimeURL string, opts hydrateOptions) error {
 	if m.cfg.Snapshots == nil && m.cfg.Workspaces == nil {
 		return nil
 	}
+	if opts.skipWorkspace && opts.skipCheckpoint {
+		return nil
+	}
+	needExtract := opts.cleanAgentHome
+
 	// Session checkpoint (/agent-home): still the legacy per-session tarball.
-	if m.cfg.Snapshots != nil {
+	if !opts.skipCheckpoint && m.cfg.Snapshots != nil {
 		ver, err := m.store.GetSessionVersion(ctx, sess.TenantID, sess.ID)
 		if err == nil && ver.CheckpointSnapshotID != "" {
 			s, err := m.store.GetSnapshot(ctx, sess.TenantID, ver.CheckpointSnapshotID)
@@ -745,44 +846,57 @@ func (m *Manager) hydrate(ctx context.Context, sb *agentsandbox.Sandbox, sess co
 				} else {
 					return restoreErr
 				}
+			} else {
+				needExtract = true
 			}
 		}
 	}
 
 	// Workspace: CAS manifest + blob hydrate via the runtime.
-	ws, err := m.store.GetWorkspace(ctx, sess.TenantID, workspaceID)
-	if err != nil {
-		return err
-	}
-	if m.cfg.Workspaces != nil && ws.CurrentSnapshotID != "" {
-		if err := m.hydrateWorkspaceCAS(ctx, sb, sess, workspaceID, turnID); err != nil {
+	if !opts.skipWorkspace {
+		ws, err := m.store.GetWorkspace(ctx, sess.TenantID, workspaceID)
+		if err != nil {
 			return err
 		}
-	} else if m.cfg.Snapshots != nil {
-		// Legacy pre-workspace-entity workspace snapshot.
-		if ver, err := m.store.GetSessionVersion(ctx, sess.TenantID, sess.ID); err == nil && ver.WorkspaceSnapshotID != "" {
-			s, err := m.store.GetSnapshot(ctx, sess.TenantID, ver.WorkspaceSnapshotID)
-			if err != nil {
+		if m.cfg.Workspaces != nil && ws.CurrentSnapshotID != "" {
+			if err := m.hydrateWorkspaceCAS(ctx, sb, sess, workspaceID, turnID, runtimeURL); err != nil {
 				return err
 			}
-			data, err := m.cfg.Snapshots.Get(ctx, s.S3URI)
-			if err != nil {
-				if !errors.Is(err, os.ErrNotExist) {
+		} else if m.cfg.Snapshots != nil {
+			// Legacy pre-workspace-entity workspace snapshot.
+			if ver, err := m.store.GetSessionVersion(ctx, sess.TenantID, sess.ID); err == nil && ver.WorkspaceSnapshotID != "" {
+				s, err := m.store.GetSnapshot(ctx, sess.TenantID, ver.WorkspaceSnapshotID)
+				if err != nil {
 					return err
 				}
-				log.Printf("[sandbox] session %s: legacy workspace object %s missing, restoring empty",
-					sess.ID, s.S3URI)
-			} else if err := sb.Write(ctx, ".ccs-ws.tgz", data, agentsandbox.WithTimeout(2*time.Minute)); err != nil {
-				return err
+				data, err := m.cfg.Snapshots.Get(ctx, s.S3URI)
+				if err != nil {
+					if !errors.Is(err, os.ErrNotExist) {
+						return err
+					}
+					log.Printf("[sandbox] session %s: legacy workspace object %s missing, restoring empty",
+						sess.ID, s.S3URI)
+				} else if err := sb.Write(ctx, ".ccs-ws.tgz", data, agentsandbox.WithTimeout(2*time.Minute)); err != nil {
+					return err
+				} else {
+					needExtract = true
+				}
 			}
 		}
 	}
 
-	_, err = sb.Run(ctx, `mkdir -p /workspace /agent-home
-if [ -f /workspace/.ccs-ws.tgz ]; then tar -xzf /workspace/.ccs-ws.tgz -C /workspace; fi
-if [ -f /workspace/.ccs-home.tgz ]; then tar -xzf /workspace/.ccs-home.tgz -C /agent-home; fi
-rm -f /workspace/.ccs-ws.tgz /workspace/.ccs-home.tgz /workspace/.ccs-hydrate.json
-true`, agentsandbox.WithTimeout(2*time.Minute))
+	if !needExtract {
+		return nil
+	}
+	var script strings.Builder
+	script.WriteString("mkdir -p /workspace /agent-home\n")
+	if opts.cleanAgentHome {
+		script.WriteString("find /agent-home -mindepth 1 -maxdepth 1 -exec rm -rf {} +\n")
+	}
+	script.WriteString("if [ -f /workspace/.ccs-ws.tgz ]; then tar -xzf /workspace/.ccs-ws.tgz -C /workspace; fi\n")
+	script.WriteString("if [ -f /workspace/.ccs-home.tgz ]; then tar -xzf /workspace/.ccs-home.tgz -C /agent-home; fi\n")
+	script.WriteString("rm -f /workspace/.ccs-ws.tgz /workspace/.ccs-home.tgz /workspace/.ccs-hydrate.json\ntrue")
+	_, err := sb.Run(ctx, script.String(), agentsandbox.WithTimeout(2*time.Minute))
 	if err != nil {
 		return fmt.Errorf("extract snapshots: %w", err)
 	}
@@ -819,7 +933,32 @@ func (m *Manager) putRuntimeFile(ctx context.Context, baseURL, path string, body
 	return nil
 }
 
-func (m *Manager) hydrateWorkspaceCAS(ctx context.Context, sb *agentsandbox.Sandbox, sess contracts.Session, workspaceID, turnID string) error {
+func (m *Manager) postRuntimeJSON(ctx context.Context, baseURL, path string, payload []byte, out any) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		strings.TrimRight(baseURL, "/")+path, bytes.NewReader(payload))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := m.syncClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, truncate(string(body), 300))
+	}
+	if err := json.Unmarshal(bytes.TrimSpace(body), out); err != nil {
+		return fmt.Errorf("decode response: %w (%s)", err, truncate(string(body), 200))
+	}
+	return nil
+}
+
+func (m *Manager) hydrateWorkspaceCAS(ctx context.Context, sb sandboxHandle, sess contracts.Session, workspaceID, turnID, runtimeURL string) error {
 	if m.cfg.WorkspaceURL == "" {
 		return errors.New("workspace sync URL not configured")
 	}
@@ -831,20 +970,26 @@ func (m *Manager) hydrateWorkspaceCAS(ctx context.Context, sb *agentsandbox.Sand
 		Workspace: "/workspace", BaseURL: strings.TrimRight(m.cfg.WorkspaceURL, "/"),
 		Token: token, WorkspaceID: workspaceID,
 	})
-	if err := sb.Write(ctx, ".ccs-hydrate.json", payload, agentsandbox.WithTimeout(30*time.Second)); err != nil {
-		return err
-	}
-	res, err := sb.Run(ctx, `curl -sS -N -X POST http://127.0.0.1:8888/v1/workspace/hydrate -H 'Content-Type: application/json' --data-binary @/workspace/.ccs-hydrate.json`,
-		agentsandbox.WithTimeout(m.cfg.TurnTimeout))
-	if err != nil {
-		return fmt.Errorf("hydrate workspace: %w", err)
-	}
-	if res.ExitCode != 0 {
-		return fmt.Errorf("hydrate workspace exit %d: %s", res.ExitCode, truncate(res.Stderr, 500))
-	}
 	var out workspace.HydrateResponse
-	if err := json.Unmarshal([]byte(strings.TrimSpace(res.Stdout)), &out); err != nil {
-		return fmt.Errorf("hydrate workspace response: %w (%s)", err, truncate(res.Stdout, 200))
+	if runtimeURL != "" {
+		if err := m.postRuntimeJSON(ctx, runtimeURL, "/v1/workspace/hydrate", payload, &out); err != nil {
+			return fmt.Errorf("hydrate workspace: %w", err)
+		}
+	} else {
+		if err := sb.Write(ctx, ".ccs-hydrate.json", payload, agentsandbox.WithTimeout(30*time.Second)); err != nil {
+			return err
+		}
+		res, err := sb.Run(ctx, `curl -sS -N -X POST http://127.0.0.1:8888/v1/workspace/hydrate -H 'Content-Type: application/json' --data-binary @/workspace/.ccs-hydrate.json`,
+			agentsandbox.WithTimeout(m.cfg.TurnTimeout))
+		if err != nil {
+			return fmt.Errorf("hydrate workspace: %w", err)
+		}
+		if res.ExitCode != 0 {
+			return fmt.Errorf("hydrate workspace exit %d: %s", res.ExitCode, truncate(res.Stderr, 500))
+		}
+		if err := json.Unmarshal([]byte(strings.TrimSpace(res.Stdout)), &out); err != nil {
+			return fmt.Errorf("hydrate workspace response: %w (%s)", err, truncate(res.Stdout, 200))
+		}
 	}
 	if !out.OK {
 		return fmt.Errorf("hydrate workspace: %s", nonEmpty(out.Error, "failed"))
@@ -853,7 +998,7 @@ func (m *Manager) hydrateWorkspaceCAS(ctx context.Context, sb *agentsandbox.Sand
 	return nil
 }
 
-func (m *Manager) dehydrateWorkspaceCAS(ctx context.Context, sb *agentsandbox.Sandbox, sess contracts.Session, workspaceID, turnID string) (workspace.DehydrateResponse, error) {
+func (m *Manager) dehydrateWorkspaceCAS(ctx context.Context, sb sandboxHandle, sess contracts.Session, workspaceID, turnID, runtimeURL string) (workspace.DehydrateResponse, error) {
 	var out workspace.DehydrateResponse
 	if m.cfg.WorkspaceURL == "" {
 		return out, errors.New("workspace sync URL not configured")
@@ -866,19 +1011,25 @@ func (m *Manager) dehydrateWorkspaceCAS(ctx context.Context, sb *agentsandbox.Sa
 		Workspace: "/workspace", BaseURL: strings.TrimRight(m.cfg.WorkspaceURL, "/"),
 		Token: token, WorkspaceID: workspaceID,
 	})
-	if err := sb.Write(ctx, ".ccs-dehydrate.json", payload, agentsandbox.WithTimeout(30*time.Second)); err != nil {
-		return out, err
-	}
-	res, err := sb.Run(ctx, `curl -sS -N -X POST http://127.0.0.1:8888/v1/workspace/dehydrate -H 'Content-Type: application/json' --data-binary @/workspace/.ccs-dehydrate.json`,
-		agentsandbox.WithTimeout(m.cfg.TurnTimeout))
-	if err != nil {
-		return out, fmt.Errorf("dehydrate workspace: %w", err)
-	}
-	if res.ExitCode != 0 {
-		return out, fmt.Errorf("dehydrate workspace exit %d: %s", res.ExitCode, truncate(res.Stderr, 500))
-	}
-	if err := json.Unmarshal([]byte(strings.TrimSpace(res.Stdout)), &out); err != nil {
-		return out, fmt.Errorf("dehydrate workspace response: %w (%s)", err, truncate(res.Stdout, 200))
+	if runtimeURL != "" {
+		if err := m.postRuntimeJSON(ctx, runtimeURL, "/v1/workspace/dehydrate", payload, &out); err != nil {
+			return out, fmt.Errorf("dehydrate workspace: %w", err)
+		}
+	} else {
+		if err := sb.Write(ctx, ".ccs-dehydrate.json", payload, agentsandbox.WithTimeout(30*time.Second)); err != nil {
+			return out, err
+		}
+		res, err := sb.Run(ctx, `curl -sS -N -X POST http://127.0.0.1:8888/v1/workspace/dehydrate -H 'Content-Type: application/json' --data-binary @/workspace/.ccs-dehydrate.json`,
+			agentsandbox.WithTimeout(m.cfg.TurnTimeout))
+		if err != nil {
+			return out, fmt.Errorf("dehydrate workspace: %w", err)
+		}
+		if res.ExitCode != 0 {
+			return out, fmt.Errorf("dehydrate workspace exit %d: %s", res.ExitCode, truncate(res.Stderr, 500))
+		}
+		if err := json.Unmarshal([]byte(strings.TrimSpace(res.Stdout)), &out); err != nil {
+			return out, fmt.Errorf("dehydrate workspace response: %w (%s)", err, truncate(res.Stdout, 200))
+		}
 	}
 	if !out.OK {
 		return out, fmt.Errorf("dehydrate workspace: %s", nonEmpty(out.Error, "failed"))
@@ -889,8 +1040,8 @@ func (m *Manager) dehydrateWorkspaceCAS(ctx context.Context, sb *agentsandbox.Sa
 // workspaceCommit dehydrates the workspace to CAS, materializes the session
 // transcript inside the workspace projection, snapshots /agent-home, and
 // advances the workspace + session versions in one PG transaction.
-func (m *Manager) workspaceCommit(ctx context.Context, sb *agentsandbox.Sandbox, sess contracts.Session, workspaceID, turnID, assistantMessageID, nativeID, harness, model string, usage contracts.Usage, expectedWS, expectedCP, fencingToken int64) error {
-	dehy, err := m.dehydrateWorkspaceCAS(ctx, sb, sess, workspaceID, turnID)
+func (m *Manager) workspaceCommit(ctx context.Context, sb sandboxHandle, sess contracts.Session, workspaceID, turnID, runtimeURL, assistantMessageID, nativeID, harness, model string, usage contracts.Usage, expectedWS, expectedCP, fencingToken int64) error {
+	dehy, err := m.dehydrateWorkspaceCAS(ctx, sb, sess, workspaceID, turnID, runtimeURL)
 	if err != nil {
 		return err
 	}
@@ -1156,7 +1307,7 @@ func nonEmpty(s, fallback string) string {
 
 // snapshotAndCommit is the legacy pre-workspace path (used only when
 // Config.Workspaces is nil).
-func (m *Manager) snapshotAndCommit(ctx context.Context, sb *agentsandbox.Sandbox, tenantID, sessionID, turnID, assistantMessageID string, expectedWS, expectedCP int64) error {
+func (m *Manager) snapshotAndCommit(ctx context.Context, sb sandboxHandle, tenantID, sessionID, turnID, assistantMessageID string, expectedWS, expectedCP int64) error {
 	if _, err := sb.Run(ctx, `tar -czf .ccs-ws.tgz --exclude=.ccs-ws.tgz --exclude=.ccs-home.tgz --exclude=.ccs-turn.json -C /workspace .
 tar -czf .ccs-home.tgz -C /agent-home .`, agentsandbox.WithTimeout(2*time.Minute)); err != nil {
 		return fmt.Errorf("tar snapshots: %w", err)
@@ -1385,7 +1536,10 @@ func (m *Manager) fail(tenantID, sessionID, turnID, msg string) {
 	log.Printf("[sandbox] turn %s failed: %s", turnID, msg)
 }
 
-func (m *Manager) release(sb *agentsandbox.Sandbox) {
+func (m *Manager) release(sb sandboxHandle) {
+	if sb == nil {
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
@@ -1393,10 +1547,10 @@ func (m *Manager) release(sb *agentsandbox.Sandbox) {
 	if err := sb.Close(ctx); err != nil {
 		log.Printf("[sandbox] close %s: %v", claim, err)
 	}
-	if claim == "" {
+	if claim == "" || m.provider == nil {
 		return
 	}
-	if err := m.client.DeleteSandbox(ctx, claim, m.cfg.Namespace); err != nil {
+	if err := m.provider.DeleteSandbox(ctx, claim, m.cfg.Namespace); err != nil {
 		log.Printf("[sandbox] delete claim %s: %v", claim, err)
 	}
 }

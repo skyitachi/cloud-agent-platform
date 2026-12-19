@@ -8,7 +8,7 @@
 #
 # Output ($DIST, default /tmp/fnos-deploy-dist):
 #   k3s, k3s-airgap-images-amd64.tar.zst, install.sh, agent-sandbox.yaml
-#   images/{sandbox,gateway,controller,postgres}.tar
+#   images/{sandbox,gateway,controller,postgres,rustfs}.tar
 #   manifests/  (copies of the repo manifests, plus the DB seed and NodePort)
 #   TAG, K3S_VERSION, AGENT_SANDBOX_VERSION
 #
@@ -38,11 +38,15 @@ download() {
   curl -fL --retry 3 --connect-timeout 15 -o "$out" "$url"
 }
 
-download "$K3S_BASE/k3s" "$DIST/k3s"
-download "$K3S_BASE/k3s-airgap-images-amd64.tar.zst" "$DIST/k3s-airgap-images-amd64.tar.zst"
-download "https://get.k3s.io" "$DIST/install.sh"
-download "$AS_BASE/sandbox-with-extensions.yaml" "$DIST/agent-sandbox.yaml"
-chmod +x "$DIST/k3s" "$DIST/install.sh"
+if [ "${SKIP_K3S_DOWNLOAD:-0}" != "1" ]; then
+  download "$K3S_BASE/k3s" "$DIST/k3s"
+  download "$K3S_BASE/k3s-airgap-images-amd64.tar.zst" "$DIST/k3s-airgap-images-amd64.tar.zst"
+  download "https://get.k3s.io" "$DIST/install.sh"
+  download "$AS_BASE/sandbox-with-extensions.yaml" "$DIST/agent-sandbox.yaml"
+  chmod +x "$DIST/k3s" "$DIST/install.sh"
+else
+  echo "==> SKIP_K3S_DOWNLOAD=1: reusing existing $DIST/k3s + agent-sandbox.yaml"
+fi
 
 echo "==> copying manifests and scripts"
 cp "$HERE"/*.sh "$DIST/"
@@ -60,6 +64,7 @@ cp "$ROOT/gateway/store/migrations/0006_native_resume.sql" "$DIST/manifests/0006
 cp "$ROOT/gateway/store/migrations/0007_user_api_keys.sql" "$DIST/manifests/0007_user_api_keys.sql"
 cp "$ROOT/gateway/store/migrations/0008_skills.sql" "$DIST/manifests/0008_skills.sql"
 cp "$ROOT/gateway/store/migrations/0009_usage_audit.sql" "$DIST/manifests/0009_usage_audit.sql"
+cp "$ROOT/gateway/store/migrations/0010_queue_indexes.sql" "$DIST/manifests/0010_queue_indexes.sql"
 cp "$HERE/manifests/0002_seed.sql" "$DIST/manifests/0002_seed.sql"
 cp "$HERE/manifests/gateway-nodeport.yaml" "$DIST/manifests/gateway-nodeport.yaml"
 
@@ -74,9 +79,19 @@ echo "==> building gateway image"
 )
 docker build -t "ccs-gateway:$TAG" "$ROOT/gateway"
 
-echo "==> pulling controller + postgres images"
-docker pull -q "registry.k8s.io/agent-sandbox/agent-sandbox-controller:$AGENT_SANDBOX_VERSION"
-docker pull -q postgres:16-alpine
+echo "==> ensuring controller + postgres images"
+for img in "registry.k8s.io/agent-sandbox/agent-sandbox-controller:$AGENT_SANDBOX_VERSION" "postgres:16-alpine"; do
+  if docker image inspect "$img" >/dev/null 2>&1; then
+    echo "    reusing local image $img"
+  else
+    docker pull -q "$img"
+  fi
+done
+RUSTFS_IMAGE="${RUSTFS_IMAGE:-rustfs/rustfs:1.0.7}"
+if ! docker image inspect "$RUSTFS_IMAGE" >/dev/null 2>&1; then
+  echo "missing local RustFS image $RUSTFS_IMAGE; build it first (see docs/rustfs.md)" >&2
+  exit 1
+fi
 
 echo "==> saving images to $DIST/images"
 docker save "claude-code-sandbox:$TAG" -o "$DIST/images/sandbox.tar"
@@ -84,6 +99,7 @@ docker save "ccs-gateway:$TAG" -o "$DIST/images/gateway.tar"
 docker save "registry.k8s.io/agent-sandbox/agent-sandbox-controller:$AGENT_SANDBOX_VERSION" \
   -o "$DIST/images/controller.tar"
 docker save postgres:16-alpine -o "$DIST/images/postgres.tar"
+docker save "$RUSTFS_IMAGE" -o "$DIST/images/rustfs.tar"
 
 printf '%s\n' "$TAG" > "$DIST/TAG"
 printf '%s\n' "$K3S_VERSION" > "$DIST/K3S_VERSION"
