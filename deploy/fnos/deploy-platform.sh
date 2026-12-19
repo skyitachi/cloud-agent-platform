@@ -133,7 +133,7 @@ NODE_NAME="${NODE_NAME:-$("${KC[@]}" get nodes -o jsonpath='{.items[0].metadata.
 echo "    labeled $NODE_NAME sandbox.gvisor=true,sandbox.microvm=true (no taint)"
 
 echo "==> importing images ($TAG)"
-for f in controller gateway runtime-agent postgres sandbox; do
+for f in controller gateway runtime-agent postgres sandbox rustfs; do
   echo "    $f"
   sudo k3s ctr images import "$ASSET_DIR/images/$f.tar" >/dev/null
 done
@@ -289,7 +289,7 @@ WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
 echo "==> rendering manifests"
-for tmpl in sandbox-template-gvisor sandbox-template-kata; do
+for tmpl in sandbox-template sandbox-template-gvisor sandbox-template-kata; do
   sed "s|image: claude-code-sandbox:[^[:space:]]*|image: claude-code-sandbox:$TAG|" \
     "$MAN/${tmpl}.yaml" > "$WORK/${tmpl}.yaml"
 done
@@ -339,6 +339,13 @@ echo "==> agent-sandbox controller"
 echo "==> postgres"
 "${KC[@]}" apply -f "$MAN/postgres.yaml" >/dev/null
 "${KC[@]}" -n default rollout status deploy/ccs-postgres --timeout=180s
+for _ in $(seq 1 30); do
+  if "${KC[@]}" -n default exec deploy/ccs-postgres -- \
+      psql -h 127.0.0.1 -U cloud -d cloud_agent -Atc "SELECT 1 FROM tenants LIMIT 0" >/dev/null 2>&1; then
+    break
+  fi
+  sleep 2
+done
 
 echo "==> migrations (idempotent; also covers existing databases)"
 "${KC[@]}" -n default exec -i deploy/ccs-postgres -- \
@@ -358,14 +365,32 @@ echo "==> migrations (idempotent; also covers existing databases)"
 "${KC[@]}" -n default exec -i deploy/ccs-postgres -- \
   psql -U cloud -d cloud_agent -v ON_ERROR_STOP=1 < "$MAN/0009_usage_audit.sql"
 "${KC[@]}" -n default exec -i deploy/ccs-postgres -- \
+  psql -U cloud -d cloud_agent -v ON_ERROR_STOP=1 < "$MAN/0010_queue_indexes.sql"
+"${KC[@]}" -n default exec -i deploy/ccs-postgres -- \
   psql -U cloud -d cloud_agent -v ON_ERROR_STOP=1 < "$MAN/0002_seed.sql"
 
-echo "==> sandbox templates + warm pools (gvisor default + kata-qemu opt-in)"
+echo "==> sandbox templates + warm pools (gvisor default + kata-qemu opt-in + holder)"
 "${KC[@]}" apply \
+  -f "$WORK/sandbox-template.yaml" \
+  -f "$MAN/warmpool.yaml" \
   -f "$WORK/sandbox-template-gvisor.yaml" \
   -f "$MAN/sandbox-warmpool-gvisor.yaml" \
   -f "$WORK/sandbox-template-kata.yaml" \
-  -f "$MAN/sandbox-warmpool-kata.yaml" >/dev/null
+  -f "$MAN/sandbox-warmpool-kata.yaml" \
+  -f "$MAN/holder-template.yaml" \
+  -f "$MAN/holder-warmpool.yaml" >/dev/null
+
+# Sandbox CRs freeze podTemplate; recycle existing warm-pool sandboxes so upgrades
+# pick up the new image/securityContext/volumes.
+echo "==> recycling warm pool sandboxes"
+"${KC[@]}" -n default delete sandbox -l agents.x-k8s.io/warm-pool-sandbox --wait=false >/dev/null 2>&1 || true
+for _ in $(seq 1 60); do
+  remaining=$("${KC[@]}" -n default get sandbox -l agents.x-k8s.io/warm-pool-sandbox \
+    --no-headers 2>/dev/null | wc -l | tr -d ' ' || true)
+  [ "${remaining:-0}" = "0" ] && break
+  sleep 2
+done
+
 wait_pool() {
   local pool="$1" want="$2"
   for _ in $(seq 1 90); do
@@ -386,13 +411,32 @@ if wait_pool claude-sandbox-pool-kata 1; then
 else
   echo "WARN: claude-sandbox-pool-kata did not become ready in time" >&2
 fi
-
-echo "==> holder template + warm pool (memory fidelity)"
-"${KC[@]}" apply -f "$MAN/holder-template.yaml" -f "$MAN/holder-warmpool.yaml" >/dev/null
 if wait_pool claude-sandbox-pool-holder 2; then
   echo "    claude-sandbox-pool-holder: 2 ready"
 else
   echo "WARN: claude-sandbox-pool-holder did not become 2x ready in time" >&2
+fi
+
+echo "==> waiting for warm pool sandbox running $TAG"
+pool_ready=false
+for _ in $(seq 1 90); do
+  pod=$("${KC[@]}" -n default get pods --no-headers 2>/dev/null \
+    | grep '^claude-sandbox-pool' | awk '$3 == "Running" {print $1; exit}' || true)
+  if [ -n "$pod" ]; then
+    got=$("${KC[@]}" -n default exec "$pod" -- curl -s4 --max-time 3 localhost:8888/ 2>/dev/null \
+      | grep -o '"build":"[^"]*"' | cut -d'"' -f4 || true)
+    if [ "$got" = "$TAG" ]; then
+      echo "    sandbox $pod is serving build $TAG"
+      pool_ready=true
+      break
+    fi
+  fi
+  sleep 2
+done
+if [ "$pool_ready" != "true" ]; then
+  echo "warm pool did not converge on build $TAG in time" >&2
+  "${KC[@]}" -n default get pods -o wide >&2
+  exit 1
 fi
 "${KC[@]}" -n default get sandboxwarmpools
 

@@ -323,6 +323,25 @@ async function fetchWorkspaceManifest(payload) {
   return m;
 }
 
+async function makeTreeWritable(target) {
+  let st;
+  try {
+    st = await fsp.lstat(target);
+  } catch {
+    return;
+  }
+  if (st.isSymbolicLink()) return;
+  if (st.isDirectory()) {
+    await fsp.chmod(target, 0o755).catch(() => {});
+    const kids = await fsp.readdir(target).catch(() => []);
+    for (const k of kids) {
+      await makeTreeWritable(path.join(target, k));
+    }
+  } else {
+    await fsp.chmod(target, 0o644).catch(() => {});
+  }
+}
+
 async function clearWorkspaceForHydrate(workspaceDir) {
   let entries = [];
   try {
@@ -333,7 +352,11 @@ async function clearWorkspaceForHydrate(workspaceDir) {
   }
   for (const e of entries) {
     if (e.name.startsWith(".ccs-")) continue; // control files written by the gateway
-    await fsp.rm(path.join(workspaceDir, e.name), { recursive: true, force: true });
+    const full = path.join(workspaceDir, e.name);
+    if (WS_RESERVED_TOP.has(e.name)) {
+      await makeTreeWritable(full);
+    }
+    await fsp.rm(full, { recursive: true, force: true });
   }
 }
 

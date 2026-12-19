@@ -72,6 +72,8 @@ func main() {
 	maxTenantConcurrent := flag.Int("max-tenant-concurrent", 2, "maximum concurrent turns per tenant")
 	tenantDailyTokenLimit := flag.Int64("tenant-daily-token-limit", 0, "per-tenant daily input+output token budget; 0 disables")
 	staleReapInterval := flag.Duration("stale-reap-interval", 30*time.Second, "interval for reaping expired leases/stale turns and resuming queued turns")
+	sandboxIdleTTL := flag.Duration("sandbox-idle-ttl", 5*time.Minute, "how long to keep a healthy sandbox Pod in IDLE_WARM state after a turn; 0 disables warm reuse")
+	maxWarmPods := flag.Int("max-warm-pods", 0, "maximum IDLE_WARM sandboxes held per gateway replica; 0 defaults to -max-concurrent")
 	flag.DurationVar(&cfg.jobTimeout, "job-timeout", 10*time.Minute, "hard cap for one job")
 	flag.DurationVar(&cfg.jobTTL, "job-ttl", time.Hour, "how long finished jobs stay queryable")
 	llmAddr := flag.String("llm-addr", ":18080", "internal LLM proxy listen address; empty disables")
@@ -390,6 +392,8 @@ func main() {
 		MaxConcurrent:         cfg.maxConcurrent,
 		MaxTenantConcurrent:   *maxTenantConcurrent,
 		TenantDailyTokenLimit: *tenantDailyTokenLimit,
+		IdleTTL:               *sandboxIdleTTL,
+		MaxWarmPods:           *maxWarmPods,
 		Model:                 *model,
 	})
 
@@ -605,6 +609,7 @@ func main() {
 	} else {
 		log.Print("all active turns drained")
 	}
+	manager.CloseWarm(shutdownCtx)
 }
 
 type api struct {

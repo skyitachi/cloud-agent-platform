@@ -10,7 +10,7 @@
 #   k3s, k3s-airgap-images-amd64.tar.zst, install.sh, agent-sandbox.yaml
 #   gvisor-x86_64.tar.bz2 + SHA512SUMS (GitHub release, includes gvisor-bin/)
 #   kata-static-<version>-amd64.tar.xz
-#   images/{sandbox,gateway,runtime-agent,controller,postgres}.tar
+#   images/{sandbox,gateway,runtime-agent,controller,postgres,rustfs}.tar
 #   kata-initrd.img (+ .sha256): minimal deterministic Kata guest initramfs
 #   manifests/  (copies of repo manifests, runtime classes, native dual WarmPools,
 #                Holder template/WarmPool, runtime-agent DaemonSet,
@@ -47,11 +47,15 @@ download() {
   curl -fL --retry 3 --connect-timeout 15 -o "$out" "$url"
 }
 
-download "$K3S_BASE/k3s" "$DIST/k3s"
-download "$K3S_BASE/k3s-airgap-images-amd64.tar.zst" "$DIST/k3s-airgap-images-amd64.tar.zst"
-download "https://get.k3s.io" "$DIST/install.sh"
-download "$AS_BASE/sandbox-with-extensions.yaml" "$DIST/agent-sandbox.yaml"
-chmod +x "$DIST/k3s" "$DIST/install.sh"
+if [ "${SKIP_K3S_DOWNLOAD:-0}" != "1" ]; then
+  download "$K3S_BASE/k3s" "$DIST/k3s"
+  download "$K3S_BASE/k3s-airgap-images-amd64.tar.zst" "$DIST/k3s-airgap-images-amd64.tar.zst"
+  download "https://get.k3s.io" "$DIST/install.sh"
+  download "$AS_BASE/sandbox-with-extensions.yaml" "$DIST/agent-sandbox.yaml"
+  chmod +x "$DIST/k3s" "$DIST/install.sh"
+else
+  echo "==> SKIP_K3S_DOWNLOAD=1: reusing existing $DIST/k3s + agent-sandbox.yaml"
+fi
 
 echo "==> runtime packages (gVisor ${GVISOR_VERSION}, Kata ${KATA_VERSION})"
 download "$GVISOR_BASE/gvisor-x86_64.tar.bz2" "$DIST/gvisor-x86_64.tar.bz2"
@@ -120,9 +124,19 @@ echo "==> building runtime-agent image"
 )
 docker build -t "ccs-runtime-agent:$TAG" "$ROOT/cmd/runtime-agent"
 
-echo "==> pulling controller + postgres images"
-docker pull -q "registry.k8s.io/agent-sandbox/agent-sandbox-controller:$AGENT_SANDBOX_VERSION"
-docker pull -q postgres:16-alpine
+echo "==> ensuring controller + postgres images"
+for img in "registry.k8s.io/agent-sandbox/agent-sandbox-controller:$AGENT_SANDBOX_VERSION" "postgres:16-alpine"; do
+  if docker image inspect "$img" >/dev/null 2>&1; then
+    echo "    reusing local image $img"
+  else
+    docker pull -q "$img"
+  fi
+done
+RUSTFS_IMAGE="${RUSTFS_IMAGE:-rustfs/rustfs:1.0.7}"
+if ! docker image inspect "$RUSTFS_IMAGE" >/dev/null 2>&1; then
+  echo "missing local RustFS image $RUSTFS_IMAGE; build it first (see docs/rustfs.md)" >&2
+  exit 1
+fi
 
 echo "==> saving images to $DIST/images"
 docker save "claude-code-sandbox:$TAG" -o "$DIST/images/sandbox.tar"
@@ -131,6 +145,7 @@ docker save "ccs-runtime-agent:$TAG" -o "$DIST/images/runtime-agent.tar"
 docker save "registry.k8s.io/agent-sandbox/agent-sandbox-controller:$AGENT_SANDBOX_VERSION" \
   -o "$DIST/images/controller.tar"
 docker save postgres:16-alpine -o "$DIST/images/postgres.tar"
+docker save "$RUSTFS_IMAGE" -o "$DIST/images/rustfs.tar"
 
 printf '%s\n' "$TAG" > "$DIST/TAG"
 printf '%s\n' "$K3S_VERSION" > "$DIST/K3S_VERSION"
