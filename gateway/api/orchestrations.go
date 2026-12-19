@@ -710,22 +710,32 @@ func (a *API) refreshOrchestration(ctx context.Context, tenantID, orchID string)
 			}
 			output = b.String()
 		}
+		oldStatus, oldOutput, oldErr := task.Status, task.Output, task.Error
+		oldFinished := task.FinishedAt
 		newStatus := turn.Status
 		newErr := ""
 		switch newStatus {
 		case contracts.TurnFailed:
-			newErr = "turn failed"
+			if strings.TrimSpace(oldErr) != "" {
+				newErr = oldErr
+			} else {
+				newErr = "turn failed"
+			}
 		case contracts.TurnCanceled:
-			newErr = "turn canceled"
+			if strings.TrimSpace(oldErr) != "" {
+				newErr = oldErr
+			} else {
+				newErr = "turn canceled"
+			}
 		}
-		oldStatus, oldOutput, oldErr := task.Status, task.Output, task.Error
-		oldFinished := task.FinishedAt
 		task.Status = newStatus
-		task.Output = output
+		if output != "" || oldOutput == "" {
+			task.Output = output
+		}
 		if turnTerminal(newStatus) {
 			task.Error = newErr
 		}
-		if turnTerminal(newStatus) && (oldStatus != newStatus || oldOutput != output || oldErr != newErr || oldFinished == nil) {
+		if turnTerminal(newStatus) && (oldStatus != newStatus || oldOutput != task.Output || oldErr != newErr || oldFinished == nil) {
 			var fin *time.Time
 			if turn.FinishedAt != nil {
 				cp := *turn.FinishedAt
