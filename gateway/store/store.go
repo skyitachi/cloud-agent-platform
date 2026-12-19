@@ -5,6 +5,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"sort"
 	"time"
@@ -158,11 +159,12 @@ type Lease struct {
 // TurnCommit is the single transaction that makes a turn durable: messages,
 // events, snapshots, and version pointers advance together.
 type TurnCommit struct {
-	TenantID   string
-	SessionID  string
-	TurnID     string
-	Status     contracts.TurnStatus
-	FinishedAt *time.Time
+	TenantID         string
+	SessionID        string
+	TurnID           string
+	ExecutionActorID string
+	Status           contracts.TurnStatus
+	FinishedAt       *time.Time
 
 	Messages []contracts.Message
 	Events   []contracts.Event
@@ -195,6 +197,15 @@ type TurnCommit struct {
 	WorkspaceFencingToken int64
 }
 
+// ActorFilter narrows ListActors queries within a tenant.
+type ActorFilter struct {
+	SessionID      string
+	StandaloneOnly bool
+	Status         contracts.ActorStatus
+	Role           string
+	Limit          int
+}
+
 // Store is the persistence contract used by the control plane.
 type Store interface {
 	Ping(ctx context.Context) error
@@ -211,6 +222,8 @@ type Store interface {
 	// false when the turn was already canceled/finished and must not run.
 	MarkTurnRunning(ctx context.Context, tenantID, turnID string) (bool, error)
 	ActiveTurn(ctx context.Context, tenantID, sessionID string) (contracts.Turn, error)
+	ActiveTurnForActor(ctx context.Context, tenantID, actorID string) (contracts.Turn, error)
+	ListActiveTurns(ctx context.Context, tenantID, sessionID string) ([]contracts.Turn, error)
 	ListQueuedTurns(ctx context.Context, limit int) ([]contracts.Turn, error)
 
 	// SubmitTurn atomically creates a queued turn, its user message, and its
@@ -221,6 +234,7 @@ type Store interface {
 
 	AppendMessage(ctx context.Context, m contracts.Message) error
 	ListMessages(ctx context.Context, tenantID, sessionID string, limit int) ([]contracts.Message, error)
+	ListMessagesByTurn(ctx context.Context, tenantID, sessionID, turnID string) ([]contracts.Message, error)
 
 	AppendEvent(ctx context.Context, e contracts.Event) error
 	ListEvents(ctx context.Context, tenantID, sessionID string, afterSeq int64, limit int) ([]contracts.Event, error)
@@ -298,6 +312,10 @@ type Store interface {
 	CreateActor(ctx context.Context, a contracts.Actor) error
 	GetActor(ctx context.Context, tenantID, actorID string) (contracts.Actor, error)
 	GetActorBySession(ctx context.Context, tenantID, sessionID string) (contracts.Actor, error)
+	ListActors(ctx context.Context, tenantID string, f ActorFilter) ([]contracts.Actor, error)
+	ListActorsBySession(ctx context.Context, tenantID, sessionID string) ([]contracts.Actor, error)
+	UpdateActorMetadata(ctx context.Context, tenantID, actorID, name, role string, metadata json.RawMessage) error
+	DeleteActor(ctx context.Context, tenantID, actorID string) error
 	UpdateActorState(ctx context.Context, tenantID, actorID string, status contracts.ActorStatus, workerID, workspaceID string, idleSince, suspendedAt *time.Time) error
 	// CASBeginResume atomically moves an actor to resuming. When expectWorkerID
 	// is non-empty it only succeeds from running+idle (warm reuse); otherwise
@@ -347,6 +365,13 @@ type Store interface {
 	UpdateWorkerHydratedWorkspace(ctx context.Context, tenantID, workerID string, wsVersion int64) error
 	ReleaseWorker(ctx context.Context, tenantID, workerID string) error
 	ListExpiredWorkers(ctx context.Context, now time.Time) ([]Worker, error)
+
+	// Multi-actor orchestrations.
+	CreateOrchestration(ctx context.Context, o contracts.ActorOrchestration, tasks []contracts.OrchestrationTask) error
+	GetOrchestration(ctx context.Context, tenantID, orchID string) (contracts.ActorOrchestration, error)
+	ListOrchestrations(ctx context.Context, tenantID, sessionID string, limit int) ([]contracts.ActorOrchestration, error)
+	UpdateOrchestrationStatus(ctx context.Context, tenantID, orchID string, status contracts.OrchestrationStatus, finishedAt *time.Time) error
+	UpdateOrchestrationTask(ctx context.Context, tenantID, taskID string, status contracts.TurnStatus, output, errMsg string, finishedAt *time.Time) error
 }
 
 // prunableActorSnapshots computes GC candidates shared by the Postgres and

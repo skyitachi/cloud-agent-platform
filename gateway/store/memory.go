@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"sort"
 	"sync"
 	"time"
@@ -29,10 +30,11 @@ type Memory struct {
 	usage           []contracts.UsageRecord
 	audit           []contracts.AuditEntry
 	actors          map[string]contracts.Actor
-	actorBySession  map[string]string
 	workers         map[string]Worker
 	actorSnapshots  map[string]ActorSnapshot
 	goldenSnapshots map[string]GoldenSnapshot
+	orchestrations  map[string]contracts.ActorOrchestration
+	orchTasks       map[string]contracts.OrchestrationTask
 }
 
 func NewMemory() *Memory {
@@ -51,10 +53,11 @@ func NewMemory() *Memory {
 		skills:          map[string]contracts.Skill{},
 		skillVersions:   map[string][]contracts.SkillVersion{},
 		actors:          map[string]contracts.Actor{},
-		actorBySession:  map[string]string{},
 		workers:         map[string]Worker{},
 		actorSnapshots:  map[string]ActorSnapshot{},
 		goldenSnapshots: map[string]GoldenSnapshot{},
+		orchestrations:  map[string]contracts.ActorOrchestration{},
+		orchTasks:       map[string]contracts.OrchestrationTask{},
 	}
 }
 
@@ -71,6 +74,9 @@ func (m *Memory) CreateSession(_ context.Context, s contracts.Session) error {
 	}
 	if s.UpdatedAt.IsZero() {
 		s.UpdatedAt = s.CreatedAt
+	}
+	if s.Kind == "" {
+		s.Kind = contracts.SessionKindChat
 	}
 	m.sessions[k] = s
 	return nil
@@ -91,7 +97,7 @@ func (m *Memory) ListSessions(_ context.Context, tenantID string, limit int) ([]
 	defer m.mu.RUnlock()
 	var out []contracts.Session
 	for _, s := range m.sessions {
-		if s.TenantID == tenantID {
+		if s.TenantID == tenantID && (s.Kind == "" || s.Kind == contracts.SessionKindChat) {
 			out = append(out, s)
 		}
 	}
@@ -185,6 +191,24 @@ func (m *Memory) ListMessages(_ context.Context, tenantID, sessionID string, lim
 	return out, nil
 }
 
+func (m *Memory) ListMessagesByTurn(_ context.Context, tenantID, sessionID, turnID string) ([]contracts.Message, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var out []contracts.Message
+	for _, msg := range m.messages[key(tenantID, sessionID)] {
+		if msg.TurnID == turnID {
+			out = append(out, msg)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.Before(out[j].CreatedAt)
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out, nil
+}
+
 func (m *Memory) AppendEvent(_ context.Context, ev contracts.Event) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -224,13 +248,11 @@ func (m *Memory) CreateSnapshot(_ context.Context, s Snapshot) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	k := key(s.TenantID, s.SessionID)
-	for _, existing := range m.snapshots[k] {
-		if existing.Kind == s.Kind && existing.Version == s.Version {
-			if existing.S3URI != s.S3URI {
-				return ErrConflict
-			}
-			return nil
+	if existing, ok := m.findSnapshot(k, s.ActorID, s.Kind, s.Version); ok {
+		if existing.S3URI != s.S3URI {
+			return ErrConflict
 		}
+		return nil
 	}
 	if s.ID == "" {
 		s.ID = NewID()
@@ -255,9 +277,16 @@ func (m *Memory) GetSnapshot(_ context.Context, tenantID, snapshotID string) (Sn
 	return Snapshot{}, ErrNotFound
 }
 
-func (m *Memory) findSnapshot(k, kind string, version int64) (Snapshot, bool) {
+func (m *Memory) findSnapshot(k, actorID, kind string, version int64) (Snapshot, bool) {
 	for _, s := range m.snapshots[k] {
-		if s.Kind == kind && s.Version == version {
+		if s.Kind != kind || s.Version != version {
+			continue
+		}
+		if actorID != "" {
+			if s.ActorID == actorID {
+				return s, true
+			}
+		} else if s.ActorID == "" {
 			return s, true
 		}
 	}
@@ -269,19 +298,115 @@ func (m *Memory) CommitTurn(_ context.Context, c TurnCommit) error {
 	defer m.mu.Unlock()
 
 	k := key(c.TenantID, c.SessionID)
+	tk := key(c.TenantID, c.TurnID)
+	t, ok := m.turns[tk]
+	if !ok {
+		return ErrNotFound
+	}
+
+	var execActor contracts.Actor
+	hasExecActor := false
+	if c.ExecutionActorID != "" {
+		a, ok := m.actors[key(c.TenantID, c.ExecutionActorID)]
+		if !ok {
+			return ErrNotFound
+		}
+		execActor = a
+		hasExecActor = true
+	}
+
+	updateSessionVersions := !hasExecActor || execActor.IsPrimary
+
 	cur, hasVersion := m.versions[k]
 	if !hasVersion {
 		cur = SessionVersion{SessionID: c.SessionID, TenantID: c.TenantID}
 	}
-	if c.WorkspaceID != "" {
-		if c.ExpectedCheckpointVersion != cur.CheckpointVersion {
+
+	// Pre-validate all version / fencing / quota preconditions before mutating.
+	if hasExecActor {
+		if c.CheckpointSnapshot != nil {
+			if c.ExpectedCheckpointVersion != execActor.CheckpointVersion {
+				return ErrConflict
+			}
+			cpSnap := *c.CheckpointSnapshot
+			if cpSnap.ActorID == "" {
+				cpSnap.ActorID = c.ExecutionActorID
+			}
+			if cpSnap.Version <= 0 {
+				cpSnap.Version = execActor.CheckpointVersion + 1
+			}
+			if cpSnap.Version <= execActor.CheckpointVersion {
+				return ErrConflict
+			}
+			if existing, ok := m.findSnapshot(k, cpSnap.ActorID, cpSnap.Kind, cpSnap.Version); ok && existing.S3URI != cpSnap.S3URI {
+				return ErrConflict
+			}
+		}
+		if c.WorkspaceID == "" {
+			if updateSessionVersions || c.WorkspaceSnapshot != nil {
+				if c.ExpectedWorkspaceVersion != cur.WorkspaceVersion {
+					return ErrConflict
+				}
+			}
+		}
+	} else {
+		if c.WorkspaceID != "" {
+			if c.ExpectedCheckpointVersion != cur.CheckpointVersion {
+				return ErrConflict
+			}
+		} else if c.ExpectedWorkspaceVersion != cur.WorkspaceVersion ||
+			c.ExpectedCheckpointVersion != cur.CheckpointVersion {
 			return ErrConflict
 		}
-	} else if c.ExpectedWorkspaceVersion != cur.WorkspaceVersion ||
-		c.ExpectedCheckpointVersion != cur.CheckpointVersion {
-		return ErrConflict
+		if c.CheckpointSnapshot != nil {
+			cpSnap := *c.CheckpointSnapshot
+			if cpSnap.Version <= 0 {
+				cpSnap.Version = cur.CheckpointVersion + 1
+			}
+			if cpSnap.Version <= cur.CheckpointVersion {
+				return ErrConflict
+			}
+			if existing, ok := m.findSnapshot(k, cpSnap.ActorID, cpSnap.Kind, cpSnap.Version); ok && existing.S3URI != cpSnap.S3URI {
+				return ErrConflict
+			}
+		}
 	}
 
+	if c.WorkspaceID != "" {
+		wk := key(c.TenantID, c.WorkspaceID)
+		ws, ok := m.workspaces[wk]
+		if !ok || (ws.Status != "active" && ws.Status != "") {
+			return ErrNotFound
+		}
+		if ws.CurrentVersion != c.ExpectedWorkspaceVersion {
+			return ErrConflict
+		}
+		if c.WorkspaceFencingToken != 0 {
+			lease, ok := m.workspaceLeases[c.WorkspaceID]
+			if !ok || lease.FencingToken != c.WorkspaceFencingToken || !lease.ExpiresAt.After(time.Now()) {
+				return ErrConflict
+			}
+		}
+		if ws.QuotaBytes > 0 && c.WorkspaceSizeBytes > ws.QuotaBytes {
+			return ErrConflict
+		}
+	} else if c.WorkspaceSnapshot != nil {
+		wsSnap := *c.WorkspaceSnapshot
+		if wsSnap.ActorID == "" && c.ExecutionActorID != "" {
+			wsSnap.ActorID = c.ExecutionActorID
+		}
+		if wsSnap.Version <= 0 {
+			wsSnap.Version = cur.WorkspaceVersion + 1
+		}
+		if wsSnap.Version <= cur.WorkspaceVersion {
+			return ErrConflict
+		}
+		if existing, ok := m.findSnapshot(k, wsSnap.ActorID, wsSnap.Kind, wsSnap.Version); ok && existing.S3URI != wsSnap.S3URI {
+			return ErrConflict
+		}
+	}
+
+	// All preconditions verified — apply mutations atomically under lock.
 	for _, msg := range c.Messages {
 		exists := false
 		for _, existing := range m.messages[k] {
@@ -292,6 +417,9 @@ func (m *Memory) CommitTurn(_ context.Context, c TurnCommit) error {
 		}
 		if exists {
 			continue
+		}
+		if msg.ExecutionActorID == "" && c.ExecutionActorID != "" {
+			msg.ExecutionActorID = c.ExecutionActorID
 		}
 		if msg.CreatedAt.IsZero() {
 			msg.CreatedAt = time.Now().UTC()
@@ -319,22 +447,7 @@ func (m *Memory) CommitTurn(_ context.Context, c TurnCommit) error {
 
 	if c.WorkspaceID != "" {
 		wk := key(c.TenantID, c.WorkspaceID)
-		ws, ok := m.workspaces[wk]
-		if !ok || ws.Status != "active" && ws.Status != "" {
-			return ErrNotFound
-		}
-		if ws.CurrentVersion != c.ExpectedWorkspaceVersion {
-			return ErrConflict
-		}
-		if c.WorkspaceFencingToken != 0 {
-			lease, ok := m.workspaceLeases[c.WorkspaceID]
-			if !ok || lease.FencingToken != c.WorkspaceFencingToken || !lease.ExpiresAt.After(time.Now()) {
-				return ErrConflict
-			}
-		}
-		if ws.QuotaBytes > 0 && c.WorkspaceSizeBytes > ws.QuotaBytes {
-			return ErrConflict
-		}
+		ws := m.workspaces[wk]
 		snap := contracts.WorkspaceSnapshot{
 			ID:           "wss_" + NewID()[:16],
 			TenantID:     c.TenantID,
@@ -355,74 +468,114 @@ func (m *Memory) CommitTurn(_ context.Context, c TurnCommit) error {
 		m.workspaces[wk] = ws
 	} else if c.WorkspaceSnapshot != nil {
 		s := *c.WorkspaceSnapshot
+		if s.TenantID == "" {
+			s.TenantID = c.TenantID
+		}
+		if s.SessionID == "" {
+			s.SessionID = c.SessionID
+		}
+		if s.ActorID == "" && c.ExecutionActorID != "" {
+			s.ActorID = c.ExecutionActorID
+		}
 		if s.Version <= 0 {
 			s.Version = cur.WorkspaceVersion + 1
-		}
-		if s.Version <= cur.WorkspaceVersion {
-			return ErrConflict
 		}
 		if s.ID == "" {
 			s.ID = NewID()
 		}
-		if existing, ok := m.findSnapshot(k, s.Kind, s.Version); ok {
-			if existing.S3URI != s.S3URI {
-				return ErrConflict
-			}
+		if existing, ok := m.findSnapshot(k, s.ActorID, s.Kind, s.Version); ok {
 			s = existing
 		} else {
+			if s.CreatedAt.IsZero() {
+				s.CreatedAt = time.Now().UTC()
+			}
 			m.snapshots[k] = append(m.snapshots[k], s)
 		}
 		cur.WorkspaceSnapshotID = s.ID
 		cur.WorkspaceVersion = s.Version
 	}
 
+	var committedCPID string
+	var committedCPVer int64
 	if c.CheckpointSnapshot != nil {
 		s := *c.CheckpointSnapshot
-		if s.Version <= 0 {
-			s.Version = cur.CheckpointVersion + 1
+		if s.TenantID == "" {
+			s.TenantID = c.TenantID
 		}
-		if s.Version <= cur.CheckpointVersion {
-			return ErrConflict
+		if s.SessionID == "" {
+			s.SessionID = c.SessionID
+		}
+		if s.ActorID == "" && c.ExecutionActorID != "" {
+			s.ActorID = c.ExecutionActorID
+		}
+		baseCPVer := cur.CheckpointVersion
+		if hasExecActor {
+			baseCPVer = execActor.CheckpointVersion
+		}
+		if s.Version <= 0 {
+			s.Version = baseCPVer + 1
 		}
 		if s.ID == "" {
 			s.ID = NewID()
 		}
-		if existing, ok := m.findSnapshot(k, s.Kind, s.Version); ok {
-			if existing.S3URI != s.S3URI {
-				return ErrConflict
-			}
+		if existing, ok := m.findSnapshot(k, s.ActorID, s.Kind, s.Version); ok {
 			s = existing
 		} else {
+			if s.CreatedAt.IsZero() {
+				s.CreatedAt = time.Now().UTC()
+			}
 			m.snapshots[k] = append(m.snapshots[k], s)
 		}
-		cur.CheckpointSnapshotID = s.ID
-		cur.CheckpointVersion = s.Version
+		committedCPID = s.ID
+		committedCPVer = s.Version
 	}
 
-	if c.HeadMessageID != "" {
-		cur.HeadMessageID = c.HeadMessageID
-	} else if len(c.Messages) > 0 {
-		cur.HeadMessageID = c.Messages[len(c.Messages)-1].ID
+	now := time.Now().UTC()
+	if hasExecActor {
+		changed := false
+		if c.CheckpointSnapshot != nil {
+			execActor.CheckpointSnapshotID = committedCPID
+			execActor.CheckpointVersion = committedCPVer
+			changed = true
+		}
+		if c.NativeID != "" {
+			execActor.NativeID = c.NativeID
+			execActor.NativeHarness = c.NativeHarness
+			changed = true
+		}
+		if changed {
+			execActor.UpdatedAt = now
+			m.actors[key(c.TenantID, c.ExecutionActorID)] = execActor
+		}
 	}
-	if c.NativeID != "" {
-		cur.NativeID = c.NativeID
-		cur.NativeHarness = c.NativeHarness
-	}
-	cur.UpdatedAt = time.Now().UTC()
-	m.versions[k] = cur
 
-	tk := key(c.TenantID, c.TurnID)
-	t, ok := m.turns[tk]
-	if !ok {
-		return ErrNotFound
+	if updateSessionVersions {
+		if c.CheckpointSnapshot != nil {
+			cur.CheckpointSnapshotID = committedCPID
+			cur.CheckpointVersion = committedCPVer
+		}
+		if c.HeadMessageID != "" {
+			cur.HeadMessageID = c.HeadMessageID
+		} else if len(c.Messages) > 0 {
+			cur.HeadMessageID = c.Messages[len(c.Messages)-1].ID
+		}
+		if c.NativeID != "" {
+			cur.NativeID = c.NativeID
+			cur.NativeHarness = c.NativeHarness
+		}
+		cur.UpdatedAt = now
+		m.versions[k] = cur
+	} else if c.WorkspaceSnapshot != nil {
+		cur.UpdatedAt = now
+		m.versions[k] = cur
 	}
+
 	status := c.Status
 	if status == "" {
 		status = contracts.TurnDone
 	}
 	finished := c.FinishedAt
 	if finished == nil {
-		now := time.Now().UTC()
 		finished = &now
 	}
 	t.Status = status
@@ -444,12 +597,12 @@ func (m *Memory) CommitTurn(_ context.Context, c TurnCommit) error {
 			rec.Model = c.Model
 		}
 		if rec.CreatedAt.IsZero() {
-			rec.CreatedAt = time.Now().UTC()
+			rec.CreatedAt = now
 		}
 		m.usage = append(m.usage, rec)
 	}
 	if s, ok := m.sessions[k]; ok {
-		s.UpdatedAt = time.Now().UTC()
+		s.UpdatedAt = now
 		m.sessions[k] = s
 	}
 	return nil
@@ -543,6 +696,9 @@ func (m *Memory) SubmitTurn(_ context.Context, t contracts.Turn, msg contracts.M
 		ev.At = now
 	}
 	msg.TenantID, msg.SessionID, msg.TurnID = t.TenantID, t.SessionID, t.ID
+	if msg.ExecutionActorID == "" && t.ExecutionActorID != "" {
+		msg.ExecutionActorID = t.ExecutionActorID
+	}
 	ev.TenantID, ev.SessionID, ev.TurnID = t.TenantID, t.SessionID, t.ID
 
 	m.turns[key(t.TenantID, t.ID)] = t
@@ -602,6 +758,60 @@ func (m *Memory) ActiveTurn(_ context.Context, tenantID, sessionID string) (cont
 		return contracts.Turn{}, ErrNotFound
 	}
 	return *latest, nil
+}
+
+func (m *Memory) ActiveTurnForActor(_ context.Context, tenantID, actorID string) (contracts.Turn, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	var latest *contracts.Turn
+	for _, t := range m.turns {
+		if t.TenantID != tenantID {
+			continue
+		}
+		if t.Status != contracts.TurnQueued && t.Status != contracts.TurnRunning {
+			continue
+		}
+		matched := t.ExecutionActorID == actorID
+		if !matched && t.ExecutionActorID == "" {
+			matched = m.primaryActorIDLocked(tenantID, t.SessionID) == actorID
+		}
+		if !matched {
+			continue
+		}
+		if latest == nil || t.CreatedAt.After(latest.CreatedAt) ||
+			(t.CreatedAt.Equal(latest.CreatedAt) && t.ID > latest.ID) {
+			cp := t
+			latest = &cp
+		}
+	}
+	if latest == nil {
+		return contracts.Turn{}, ErrNotFound
+	}
+	return *latest, nil
+}
+
+func (m *Memory) ListActiveTurns(_ context.Context, tenantID, sessionID string) ([]contracts.Turn, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	var out []contracts.Turn
+	for _, t := range m.turns {
+		if t.TenantID != tenantID || t.SessionID != sessionID {
+			continue
+		}
+		if t.Status != contracts.TurnQueued && t.Status != contracts.TurnRunning {
+			continue
+		}
+		out = append(out, t)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.Before(out[j].CreatedAt)
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out, nil
 }
 
 // ---- Workspace methods ----
@@ -1268,6 +1478,11 @@ func (m *Memory) DeleteSession(_ context.Context, tenantID, sessionID string) ([
 			delete(m.leases, id)
 		}
 	}
+	for ak, a := range m.actors {
+		if a.TenantID == tenantID && a.SessionID == sessionID {
+			delete(m.actors, ak)
+		}
+	}
 	return uris, nil
 }
 
@@ -1399,6 +1614,38 @@ func cloneActorTime(t *time.Time) *time.Time {
 	return &v
 }
 
+func cloneActor(a contracts.Actor) contracts.Actor {
+	a.IdleSince = cloneActorTime(a.IdleSince)
+	a.SuspendedAt = cloneActorTime(a.SuspendedAt)
+	if len(a.Metadata) > 0 {
+		a.Metadata = append(json.RawMessage(nil), a.Metadata...)
+	}
+	return a
+}
+
+func (m *Memory) primaryActorIDLocked(tenantID, sessionID string) string {
+	if sessionID == "" {
+		return ""
+	}
+	var best *contracts.Actor
+	for _, a := range m.actors {
+		if a.TenantID != tenantID || a.SessionID != sessionID {
+			continue
+		}
+		if best == nil ||
+			(a.IsPrimary && !best.IsPrimary) ||
+			(a.IsPrimary == best.IsPrimary && a.CreatedAt.Before(best.CreatedAt)) ||
+			(a.IsPrimary == best.IsPrimary && a.CreatedAt.Equal(best.CreatedAt) && a.ID < best.ID) {
+			cp := a
+			best = &cp
+		}
+	}
+	if best == nil {
+		return ""
+	}
+	return best.ID
+}
+
 func (m *Memory) CreateActor(_ context.Context, a contracts.Actor) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1406,9 +1653,12 @@ func (m *Memory) CreateActor(_ context.Context, a contracts.Actor) error {
 	if _, ok := m.actors[k]; ok {
 		return ErrConflict
 	}
-	sk := key(a.TenantID, a.SessionID)
-	if _, ok := m.actorBySession[sk]; ok {
-		return ErrConflict
+	if a.SessionID != "" && a.IsPrimary {
+		for _, existing := range m.actors {
+			if existing.TenantID == a.TenantID && existing.SessionID == a.SessionID && existing.IsPrimary {
+				return ErrConflict
+			}
+		}
 	}
 	now := time.Now().UTC()
 	if a.CreatedAt.IsZero() {
@@ -1426,10 +1676,14 @@ func (m *Memory) CreateActor(_ context.Context, a contracts.Actor) error {
 	if a.RuntimeClass == "" {
 		a.RuntimeClass = contracts.RuntimeClassRunc
 	}
-	a.IdleSince = cloneActorTime(a.IdleSince)
-	a.SuspendedAt = cloneActorTime(a.SuspendedAt)
-	m.actors[k] = a
-	m.actorBySession[sk] = a.ID
+	if a.Role == "" {
+		if a.IsPrimary {
+			a.Role = "primary"
+		} else {
+			a.Role = "worker"
+		}
+	}
+	m.actors[k] = cloneActor(a)
 	return nil
 }
 
@@ -1440,21 +1694,133 @@ func (m *Memory) GetActor(_ context.Context, tenantID, actorID string) (contract
 	if !ok {
 		return contracts.Actor{}, ErrNotFound
 	}
-	return a, nil
+	return cloneActor(a), nil
 }
 
 func (m *Memory) GetActorBySession(_ context.Context, tenantID, sessionID string) (contracts.Actor, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	id, ok := m.actorBySession[key(tenantID, sessionID)]
-	if !ok {
+	id := m.primaryActorIDLocked(tenantID, sessionID)
+	if id == "" {
 		return contracts.Actor{}, ErrNotFound
 	}
 	a, ok := m.actors[key(tenantID, id)]
 	if !ok {
 		return contracts.Actor{}, ErrNotFound
 	}
-	return a, nil
+	return cloneActor(a), nil
+}
+
+func (m *Memory) ListActors(_ context.Context, tenantID string, f ActorFilter) ([]contracts.Actor, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	limit := f.Limit
+	if limit <= 0 {
+		limit = 100
+	}
+	var out []contracts.Actor
+	for _, a := range m.actors {
+		if a.TenantID != tenantID {
+			continue
+		}
+		if f.StandaloneOnly && a.SessionID != "" {
+			continue
+		}
+		if f.SessionID != "" && a.SessionID != f.SessionID {
+			continue
+		}
+		if f.Status != "" && a.Status != f.Status {
+			continue
+		}
+		if f.Role != "" && a.Role != f.Role {
+			continue
+		}
+		out = append(out, cloneActor(a))
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.After(out[j].CreatedAt)
+		}
+		return out[i].ID > out[j].ID
+	})
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+func (m *Memory) ListActorsBySession(_ context.Context, tenantID, sessionID string) ([]contracts.Actor, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if sessionID == "" {
+		return nil, nil
+	}
+	var out []contracts.Actor
+	for _, a := range m.actors {
+		if a.TenantID == tenantID && a.SessionID == sessionID {
+			out = append(out, cloneActor(a))
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].IsPrimary != out[j].IsPrimary {
+			return out[i].IsPrimary
+		}
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.Before(out[j].CreatedAt)
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out, nil
+}
+
+func (m *Memory) UpdateActorMetadata(_ context.Context, tenantID, actorID, name, role string, metadata json.RawMessage) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k := key(tenantID, actorID)
+	a, ok := m.actors[k]
+	if !ok {
+		return ErrNotFound
+	}
+	if name != "" {
+		a.Name = name
+	}
+	if role != "" {
+		a.Role = role
+	}
+	if len(metadata) > 0 {
+		a.Metadata = append(json.RawMessage(nil), metadata...)
+	}
+	a.UpdatedAt = time.Now().UTC()
+	m.actors[k] = a
+	return nil
+}
+
+func (m *Memory) DeleteActor(_ context.Context, tenantID, actorID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k := key(tenantID, actorID)
+	if _, ok := m.actors[k]; !ok {
+		return ErrNotFound
+	}
+	delete(m.actors, k)
+	for sk, snap := range m.actorSnapshots {
+		if snap.TenantID == tenantID && snap.ActorID == actorID {
+			delete(m.actorSnapshots, sk)
+		}
+	}
+	for ak, child := range m.actors {
+		if child.TenantID == tenantID && child.ParentActorID == actorID {
+			child.ParentActorID = ""
+			m.actors[ak] = child
+		}
+	}
+	for wk, w := range m.workers {
+		if w.TenantID == tenantID && w.ActorID == actorID {
+			w.ActorID = ""
+			m.workers[wk] = w
+		}
+	}
+	return nil
 }
 
 func (m *Memory) UpdateActorState(_ context.Context, tenantID, actorID string, status contracts.ActorStatus, workerID, workspaceID string, idleSince, suspendedAt *time.Time) error {
@@ -2044,5 +2410,167 @@ func (m *Memory) SetAgentGoldenSnapshot(_ context.Context, tenantID, agentID, go
 	a.GoldenSnapshotID = goldenID
 	a.UpdatedAt = time.Now().UTC()
 	m.agents[k] = a
+	return nil
+}
+
+func cloneOrchestration(o contracts.ActorOrchestration) contracts.ActorOrchestration {
+	o.FinishedAt = cloneActorTime(o.FinishedAt)
+	if len(o.Metadata) > 0 {
+		o.Metadata = append(json.RawMessage(nil), o.Metadata...)
+	}
+	if len(o.Tasks) > 0 {
+		tasks := make([]contracts.OrchestrationTask, len(o.Tasks))
+		for i, t := range o.Tasks {
+			t.FinishedAt = cloneActorTime(t.FinishedAt)
+			tasks[i] = t
+		}
+		o.Tasks = tasks
+	}
+	return o
+}
+
+func (m *Memory) orchestrationTasksLocked(tenantID, orchID string) []contracts.OrchestrationTask {
+	var tasks []contracts.OrchestrationTask
+	for _, t := range m.orchTasks {
+		if t.TenantID == tenantID && t.OrchestrationID == orchID {
+			t.FinishedAt = cloneActorTime(t.FinishedAt)
+			tasks = append(tasks, t)
+		}
+	}
+	sort.Slice(tasks, func(i, j int) bool {
+		if !tasks[i].CreatedAt.Equal(tasks[j].CreatedAt) {
+			return tasks[i].CreatedAt.Before(tasks[j].CreatedAt)
+		}
+		return tasks[i].ID < tasks[j].ID
+	})
+	return tasks
+}
+
+func (m *Memory) CreateOrchestration(_ context.Context, o contracts.ActorOrchestration, tasks []contracts.OrchestrationTask) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := time.Now().UTC()
+	if o.ID == "" {
+		o.ID = "orch_" + NewID()[:16]
+	}
+	okKey := key(o.TenantID, o.ID)
+	if _, exists := m.orchestrations[okKey]; exists {
+		return ErrConflict
+	}
+	prepared := make([]contracts.OrchestrationTask, len(tasks))
+	seenTask := map[string]bool{}
+	for i, t := range tasks {
+		if t.ID == "" {
+			t.ID = "otask_" + NewID()[:16]
+		}
+		if t.TenantID == "" {
+			t.TenantID = o.TenantID
+		}
+		t.OrchestrationID = o.ID
+		if t.Status == "" {
+			t.Status = contracts.TurnQueued
+		}
+		if t.CreatedAt.IsZero() {
+			t.CreatedAt = now
+		}
+		if t.UpdatedAt.IsZero() {
+			t.UpdatedAt = t.CreatedAt
+		}
+		t.FinishedAt = cloneActorTime(t.FinishedAt)
+		tk := key(t.TenantID, t.ID)
+		if _, exists := m.orchTasks[tk]; exists || seenTask[tk] {
+			return ErrConflict
+		}
+		seenTask[tk] = true
+		prepared[i] = t
+	}
+	if o.Status == "" {
+		o.Status = contracts.OrchestrationRunning
+	}
+	if o.CreatedAt.IsZero() {
+		o.CreatedAt = now
+	}
+	if o.UpdatedAt.IsZero() {
+		o.UpdatedAt = o.CreatedAt
+	}
+	o.Tasks = nil
+	m.orchestrations[okKey] = cloneOrchestration(o)
+	for _, t := range prepared {
+		m.orchTasks[key(t.TenantID, t.ID)] = t
+	}
+	return nil
+}
+
+func (m *Memory) GetOrchestration(_ context.Context, tenantID, orchID string) (contracts.ActorOrchestration, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	o, ok := m.orchestrations[key(tenantID, orchID)]
+	if !ok {
+		return contracts.ActorOrchestration{}, ErrNotFound
+	}
+	o = cloneOrchestration(o)
+	o.Tasks = m.orchestrationTasksLocked(tenantID, orchID)
+	return o, nil
+}
+
+func (m *Memory) ListOrchestrations(_ context.Context, tenantID, sessionID string, limit int) ([]contracts.ActorOrchestration, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if limit <= 0 {
+		limit = 100
+	}
+	var out []contracts.ActorOrchestration
+	for _, o := range m.orchestrations {
+		if o.TenantID != tenantID {
+			continue
+		}
+		if sessionID != "" && o.SessionID != sessionID {
+			continue
+		}
+		cp := cloneOrchestration(o)
+		cp.Tasks = m.orchestrationTasksLocked(tenantID, o.ID)
+		out = append(out, cp)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.After(out[j].CreatedAt)
+		}
+		return out[i].ID > out[j].ID
+	})
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+func (m *Memory) UpdateOrchestrationStatus(_ context.Context, tenantID, orchID string, status contracts.OrchestrationStatus, finishedAt *time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k := key(tenantID, orchID)
+	o, ok := m.orchestrations[k]
+	if !ok {
+		return ErrNotFound
+	}
+	o.Status = status
+	o.FinishedAt = cloneActorTime(finishedAt)
+	o.UpdatedAt = time.Now().UTC()
+	m.orchestrations[k] = o
+	return nil
+}
+
+func (m *Memory) UpdateOrchestrationTask(_ context.Context, tenantID, taskID string, status contracts.TurnStatus, output, errMsg string, finishedAt *time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k := key(tenantID, taskID)
+	t, ok := m.orchTasks[k]
+	if !ok {
+		return ErrNotFound
+	}
+	t.Status = status
+	t.Output = output
+	t.Error = errMsg
+	t.FinishedAt = cloneActorTime(finishedAt)
+	t.UpdatedAt = time.Now().UTC()
+	m.orchTasks[k] = t
 	return nil
 }
