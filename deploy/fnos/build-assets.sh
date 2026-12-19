@@ -14,7 +14,7 @@
 #   kata-initrd.img (+ .sha256): minimal deterministic Kata guest initramfs
 #   manifests/  (copies of repo manifests, runtime classes, native dual WarmPools,
 #                Holder template/WarmPool, runtime-agent DaemonSet,
-#                worker-pools ConfigMap, DB migrations incl. 0012, seed, NodePort)
+#                worker-pools ConfigMap, DB migrations incl. 0012/0013, seed, NodePort)
 #   TAG, K3S_VERSION, AGENT_SANDBOX_VERSION, GVISOR_VERSION, KATA_VERSION
 #
 # Copy $DIST to fnOS and run install-k3s.sh / deploy-platform.sh there.
@@ -99,6 +99,7 @@ cp "$ROOT/gateway/store/migrations/0009_usage_audit.sql" "$DIST/manifests/0009_u
 cp "$ROOT/gateway/store/migrations/0010_queue_indexes.sql" "$DIST/manifests/0010_queue_indexes.sql"
 cp "$ROOT/gateway/store/migrations/0011_actors.sql" "$DIST/manifests/0011_actors.sql"
 cp "$ROOT/gateway/store/migrations/0012_substrate_runtime.sql" "$DIST/manifests/0012_substrate_runtime.sql"
+cp "$ROOT/gateway/store/migrations/0013_multi_actor.sql" "$DIST/manifests/0013_multi_actor.sql"
 cp "$HERE/manifests/0002_seed.sql" "$DIST/manifests/0002_seed.sql"
 cp "$HERE/manifests/gateway-nodeport.yaml" "$DIST/manifests/gateway-nodeport.yaml"
 

@@ -2,7 +2,6 @@
 package api
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -93,10 +92,26 @@ func (a *API) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/workspaces/{id}/fork", a.forkWorkspace)
 	mux.HandleFunc("GET /v1/workspaces/{id}/archive", a.archiveWorkspace)
 	mux.HandleFunc("POST /v1/workspaces/{id}/feishu/code", a.createWorkspaceFeishuCode)
+	mux.HandleFunc("GET /v1/actors", a.listActors)
+	mux.HandleFunc("POST /v1/actors", a.createActor)
+	mux.HandleFunc("GET /v1/actors/{id}", a.getActor)
+	mux.HandleFunc("PATCH /v1/actors/{id}", a.patchActor)
+	mux.HandleFunc("DELETE /v1/actors/{id}", a.deleteActor)
+	mux.HandleFunc("POST /v1/actors/{id}/fork", a.forkActor)
+	mux.HandleFunc("POST /v1/actors/{id}/suspend", a.suspendActor)
+	mux.HandleFunc("POST /v1/actors/{id}/turns", a.submitActorTurn)
+	mux.HandleFunc("GET /v1/turns/{id}", a.getTurn)
+	mux.HandleFunc("POST /v1/orchestrations", a.createOrchestration)
+	mux.HandleFunc("GET /v1/orchestrations", a.listOrchestrations)
+	mux.HandleFunc("GET /v1/orchestrations/{id}", a.getOrchestration)
+	mux.HandleFunc("POST /v1/orchestrations/{id}/cancel", a.cancelOrchestration)
 	mux.HandleFunc("GET /v1/sessions", a.listSessions)
 	mux.HandleFunc("POST /v1/sessions", a.createSession)
 	mux.HandleFunc("GET /v1/sessions/{id}", a.getSession)
 	mux.HandleFunc("PATCH /v1/sessions/{id}/actor", a.updateSessionActor)
+	mux.HandleFunc("GET /v1/sessions/{id}/actors", a.listSessionActors)
+	mux.HandleFunc("POST /v1/sessions/{id}/actors", a.createSessionActor)
+	mux.HandleFunc("POST /v1/sessions/{id}/orchestrations", a.createSessionOrchestration)
 	mux.HandleFunc("POST /v1/sessions/{id}/turns", a.submitTurn)
 	mux.HandleFunc("GET /v1/sessions/{id}/events", a.events)
 	mux.HandleFunc("POST /v1/sessions/{id}/interrupt", a.interrupt)
@@ -199,6 +214,9 @@ func (a *API) createSession(w http.ResponseWriter, r *http.Request) {
 		SessionID:     s.ID,
 		AgentID:       s.AgentID,
 		WorkspaceID:   workspaceID,
+		Name:          "primary",
+		Role:          "primary",
+		IsPrimary:     true,
 		Status:        contracts.ActorSuspended,
 		Fidelity:      resolvedFidelity,
 		RuntimeClass:  resolvedRC,
@@ -245,7 +263,17 @@ func (a *API) getSession(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "get actor: "+err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"session": s, "messages": messages, "role": role, "actor": actor})
+	actors, err := a.Store.ListActorsBySession(r.Context(), s.TenantID, s.ID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "list actors: "+err.Error())
+		return
+	}
+	if actors == nil {
+		actors = []contracts.Actor{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"session": s, "messages": messages, "role": role, "actor": actor, "actors": actors,
+	})
 }
 
 func (a *API) submitTurn(w http.ResponseWriter, r *http.Request) {
@@ -268,12 +296,47 @@ func (a *API) submitTurn(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "message.parts is required")
 		return
 	}
-	if _, err := a.Store.ActiveTurn(r.Context(), p.TenantID, id); err == nil {
-		writeErr(w, http.StatusConflict, "a turn is already active")
-		return
-	} else if !errors.Is(err, store.ErrNotFound) {
-		writeErr(w, http.StatusInternalServerError, "active turn: "+err.Error())
-		return
+	var targetActorID string
+	if requested := strings.TrimSpace(req.ActorID); requested != "" {
+		act, err := a.Store.GetActor(r.Context(), p.TenantID, requested)
+		if errors.Is(err, store.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "actor not found")
+			return
+		}
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "get actor: "+err.Error())
+			return
+		}
+		if act.SessionID != sess.ID {
+			writeErr(w, http.StatusBadRequest, "actor does not belong to session")
+			return
+		}
+		targetActorID = act.ID
+	} else {
+		act, err := a.Store.GetActorBySession(r.Context(), p.TenantID, sess.ID)
+		if err == nil {
+			targetActorID = act.ID
+		} else if !errors.Is(err, store.ErrNotFound) {
+			writeErr(w, http.StatusInternalServerError, "get actor: "+err.Error())
+			return
+		}
+	}
+	if targetActorID != "" {
+		if _, err := a.Store.ActiveTurnForActor(r.Context(), p.TenantID, targetActorID); err == nil {
+			writeErr(w, http.StatusConflict, "a turn is already active for this actor")
+			return
+		} else if !errors.Is(err, store.ErrNotFound) {
+			writeErr(w, http.StatusInternalServerError, "active turn: "+err.Error())
+			return
+		}
+	} else {
+		if _, err := a.Store.ActiveTurn(r.Context(), p.TenantID, id); err == nil {
+			writeErr(w, http.StatusConflict, "a turn is already active")
+			return
+		} else if !errors.Is(err, store.ErrNotFound) {
+			writeErr(w, http.StatusInternalServerError, "active turn: "+err.Error())
+			return
+		}
 	}
 
 	clientMsgID := strings.TrimSpace(req.ClientMsgID)
@@ -285,13 +348,15 @@ func (a *API) submitTurn(w http.ResponseWriter, r *http.Request) {
 
 	turn := contracts.Turn{
 		ID: turnID, TenantID: p.TenantID, SessionID: id, ActorID: p.UserID,
-		Status: contracts.TurnQueued, ClientMsgID: clientMsgID,
+		ExecutionActorID: targetActorID, Status: contracts.TurnQueued, ClientMsgID: clientMsgID,
 	}
 	msg := contracts.Message{
 		ID: msgID, TenantID: p.TenantID, SessionID: id, TurnID: turnID,
-		Role: contracts.RoleUser, Parts: req.Message.Parts,
+		ExecutionActorID: targetActorID, Role: contracts.RoleUser, Parts: req.Message.Parts,
 	}
-	data, _ := json.Marshal(map[string]any{"turn_id": turnID, "actor_id": p.UserID})
+	data, _ := json.Marshal(map[string]any{
+		"turn_id": turnID, "actor_id": p.UserID, "execution_actor_id": targetActorID,
+	})
 	ev := contracts.Event{
 		TenantID: p.TenantID, SessionID: id, TurnID: turnID,
 		Kind: contracts.EventTurnQueued, Data: data,
@@ -317,10 +382,14 @@ func (a *API) submitTurn(w http.ResponseWriter, r *http.Request) {
 		a.Dispatcher.Dispatch(p.TenantID, id, turnID)
 	}
 
-	a.audit(r, p, "turn.submit", id, map[string]any{"turn_id": turnID})
-	writeJSON(w, http.StatusAccepted, map[string]any{
+	a.audit(r, p, "turn.submit", id, map[string]any{"turn_id": turnID, "execution_actor_id": targetActorID})
+	resp := map[string]any{
 		"turn_id": turnID, "status": contracts.TurnQueued, "seq": ev.Seq,
-	})
+	}
+	if targetActorID != "" {
+		resp["actor_id"] = targetActorID
+	}
+	writeJSON(w, http.StatusAccepted, resp)
 }
 
 func (a *API) events(w http.ResponseWriter, r *http.Request) {
@@ -401,25 +470,100 @@ func (a *API) interrupt(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	ctx := r.Context()
 	id := sess.ID
-
-	turn, err := a.Store.ActiveTurn(r.Context(), p.TenantID, id)
-	if errors.Is(err, store.ErrNotFound) {
-		writeErr(w, http.StatusConflict, "no active turn")
+	var req struct {
+		ActorID string `json:"actor_id"`
+		TurnID  string `json:"turn_id"`
+	}
+	if err := decodeJSON(w, r, &req); err != nil && !errors.Is(err, io.EOF) {
+		writeErr(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "active turn: "+err.Error())
-		return
+	req.ActorID = strings.TrimSpace(req.ActorID)
+	if req.ActorID == "" {
+		req.ActorID = strings.TrimSpace(r.URL.Query().Get("actor_id"))
+	}
+	req.TurnID = strings.TrimSpace(req.TurnID)
+	if req.TurnID == "" {
+		req.TurnID = strings.TrimSpace(r.URL.Query().Get("turn_id"))
+	}
+
+	var turn contracts.Turn
+	var err error
+	switch {
+	case req.TurnID != "":
+		turn, err = a.Store.GetTurn(ctx, p.TenantID, req.TurnID)
+		if errors.Is(err, store.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "turn not found")
+			return
+		}
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "get turn: "+err.Error())
+			return
+		}
+		if turn.SessionID != sess.ID || (turn.Status != contracts.TurnQueued && turn.Status != contracts.TurnRunning) {
+			writeErr(w, http.StatusConflict, "turn is not active in this session")
+			return
+		}
+	case req.ActorID != "":
+		act, aerr := a.Store.GetActor(ctx, p.TenantID, req.ActorID)
+		if errors.Is(aerr, store.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "actor not found")
+			return
+		}
+		if aerr != nil {
+			writeErr(w, http.StatusInternalServerError, "get actor: "+aerr.Error())
+			return
+		}
+		if act.SessionID != sess.ID {
+			writeErr(w, http.StatusBadRequest, "actor does not belong to session")
+			return
+		}
+		turn, err = a.Store.ActiveTurnForActor(ctx, p.TenantID, act.ID)
+		if errors.Is(err, store.ErrNotFound) {
+			writeErr(w, http.StatusConflict, "no active turn")
+			return
+		}
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "active turn: "+err.Error())
+			return
+		}
+	default:
+		found := false
+		if act, aerr := a.Store.GetActorBySession(ctx, p.TenantID, id); aerr == nil {
+			if t, terr := a.Store.ActiveTurnForActor(ctx, p.TenantID, act.ID); terr == nil {
+				turn = t
+				found = true
+			} else if !errors.Is(terr, store.ErrNotFound) {
+				writeErr(w, http.StatusInternalServerError, "active turn: "+terr.Error())
+				return
+			}
+		} else if !errors.Is(aerr, store.ErrNotFound) {
+			writeErr(w, http.StatusInternalServerError, "get actor: "+aerr.Error())
+			return
+		}
+		if !found {
+			t, terr := a.Store.ActiveTurn(ctx, p.TenantID, id)
+			if errors.Is(terr, store.ErrNotFound) {
+				writeErr(w, http.StatusConflict, "no active turn")
+				return
+			}
+			if terr != nil {
+				writeErr(w, http.StatusInternalServerError, "active turn: "+terr.Error())
+				return
+			}
+			turn = t
+		}
 	}
 
 	now := a.now()
-	if err := a.Store.UpdateTurnStatus(r.Context(), p.TenantID, turn.ID, contracts.TurnCanceled, &now); err != nil {
+	if err := a.Store.UpdateTurnStatus(ctx, p.TenantID, turn.ID, contracts.TurnCanceled, &now); err != nil {
 		writeErr(w, http.StatusInternalServerError, "cancel turn: "+err.Error())
 		return
 	}
 	data, _ := json.Marshal(map[string]any{"turn_id": turn.ID, "reason": "interrupted by user"})
-	ev, err := a.Store.AppendSessionEvent(r.Context(), contracts.Event{
+	ev, err := a.Store.AppendSessionEvent(ctx, contracts.Event{
 		TenantID: p.TenantID, SessionID: id, TurnID: turn.ID,
 		Kind: contracts.EventTurnCanceled, Data: data,
 	})
@@ -427,14 +571,8 @@ func (a *API) interrupt(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "append event: "+err.Error())
 		return
 	}
-	_ = a.Broker.Publish(r.Context(), id, ev)
-	if it, ok := a.Dispatcher.(interface {
-		Interrupt(ctx context.Context, tenantID, sessionID, turnID string) error
-	}); ok {
-		ictx, icancel := context.WithTimeout(r.Context(), 5*time.Second)
-		_ = it.Interrupt(ictx, p.TenantID, id, turn.ID)
-		icancel()
-	}
+	_ = a.Broker.Publish(ctx, id, ev)
+	a.interruptDispatchedTurn(ctx, p.TenantID, id, turn.ID)
 
 	a.audit(r, p, "turn.interrupt", id, map[string]any{"turn_id": turn.ID})
 	writeJSON(w, http.StatusAccepted, map[string]any{
