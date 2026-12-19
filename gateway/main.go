@@ -27,19 +27,24 @@ import (
 	"syscall"
 	"time"
 
+	actormanager "gateway/actor"
 	sessionapi "gateway/api"
 	"gateway/auth"
 	sessionbroker "gateway/broker"
 	feishu "gateway/channel/feishu"
+	"gateway/contracts"
 	"gateway/directory"
 	"gateway/llmproxy"
 	"gateway/maintenance"
 	"gateway/metrics"
+	rt "gateway/runtime"
 	sandboxmanager "gateway/sandbox"
 	"gateway/snapshot"
 	sessionstore "gateway/store"
 	"gateway/workspace"
 
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
 	"sigs.k8s.io/agent-sandbox/clients/go/sandbox"
 )
 
@@ -92,7 +97,33 @@ func main() {
 	workspaceGCMinAge := flag.Duration("workspace-gc-min-age", time.Hour, "minimum blob age before GC sweeps it")
 	workspaceRetention := flag.Duration("workspace-retention", 7*24*time.Hour, "soft-deleted workspace retention before automatic purge; 0 disables")
 	model := flag.String("model", strings.TrimSpace(os.Getenv("ANTHROPIC_DEFAULT_SONNET_MODEL")), "model sent to the runtime; empty uses the harness default")
+	actorIdleTTL := flag.Duration("actor-idle-ttl", 2*time.Minute, "keep a running actor's worker warm for this long after a turn before suspending (0 suspends immediately)")
+	actorReapInterval := flag.Duration("actor-reap-interval", 15*time.Second, "how often the leader reaps idle actors and expired workers")
+	defaultRuntimeClass := flag.String("default-runtime-class", "gvisor", "default sandbox runtime class (gvisor|kata-qemu|runc)")
+	defaultFidelity := flag.String("default-fidelity", "rootfs", "default actor snapshot fidelity (volumes|rootfs|memory)")
+	allowRunc := flag.Bool("allow-runc", false, "permit the dev-only runc runtime class")
+	workerPools := flag.String("worker-pools", "", "JSON/YAML file or inline JSON mapping (runtime_class, harness_type, mode) to SandboxWarmPools")
+	runtimeAgentPort := flag.Int("runtime-agent-port", 9443, "port of ccs-runtime-agent on each node")
+	runtimeAgentURL := flag.String("runtime-agent-url", "", "optional static ccs-runtime-agent base URL override (e.g. http://192.168.0.112:9443)")
+	runtimeAgentToken := flag.String("runtime-agent-token", os.Getenv("CCS_RUNTIME_AGENT_TOKEN"), "shared bearer token for ccs-runtime-agent")
+	actorCheckpointTimeout := flag.Duration("actor-checkpoint-timeout", 30*time.Second, "hard cap on NodeAgent.Checkpoint (memory; rootfs uses <=15s)")
+	actorRestoreTimeout := flag.Duration("actor-restore-timeout", 15*time.Second, "hard cap on NodeAgent.Restore before fallback")
+	actorSnapshotKeep := flag.Int("actor-snapshot-keep", 1, "number of recent ready actor snapshots retained per actor")
+	snapshotStaleTTL := flag.Duration("snapshot-stale-ttl", time.Hour, "grace period before GC sweeps old/incompatible snapshots")
+	snapshotGCInterval := flag.Duration("snapshot-gc-interval", 5*time.Minute, "leader GC interval for actor/golden snapshots")
+	snapshotMaxTotalBytes := flag.Int64("snapshot-max-total-bytes", 10<<30, "soft watermark on total ready actor snapshot bytes")
 	flag.Parse()
+
+	pools, err := rt.ParseWorkerPools(*workerPools, rt.Options{
+		Namespace:           cfg.namespace,
+		LegacyPool:          cfg.pool,
+		DefaultRuntimeClass: *defaultRuntimeClass,
+		DefaultFidelity:     *defaultFidelity,
+		AllowRunc:           *allowRunc,
+	})
+	if err != nil {
+		log.Fatalf("worker pools: %v", err)
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -217,6 +248,19 @@ func main() {
 		sessionStore = sessionstore.NewMemory()
 		directoryStore = directory.NewMemory()
 	}
+	// Legacy compatibility: 0012 gives pre-existing actors runtime_class='runc'
+	// via column default. If runc is not permitted/configured, migrate those
+	// actors to the platform default so existing sessions keep working (their
+	// workspace CAS + /agent-home snapshots are runtime-agnostic).
+	if pools.DefaultRuntimeClass() != contracts.RuntimeClassRunc {
+		if _, rerr := pools.ResolveNative(contracts.RuntimeClassRunc, cfg.harness); rerr != nil {
+			if n, berr := sessionStore.BackfillLegacyActorRuntimeClass(ctx, pools.DefaultRuntimeClass()); berr != nil {
+				log.Printf("legacy actor runtime backfill: %v", berr)
+			} else if n > 0 {
+				log.Printf("legacy actor runtime backfill: migrated %d actor(s) runc -> %s", n, pools.DefaultRuntimeClass())
+			}
+		}
+	}
 	if n, err := sessionStore.RecoverStaleState(context.Background()); err != nil {
 		log.Printf("reap stale state: %v", err)
 	} else if n > 0 {
@@ -287,12 +331,54 @@ func main() {
 	hostname, _ := os.Hostname()
 	holderID := hostname + "-" + sessionstore.NewID()[:8]
 	uploadStaging := workspace.NewStaging()
+	var kubeClient kubernetes.Interface
+	if rc, rerr := rest.InClusterConfig(); rerr == nil {
+		if cs, cerr := kubernetes.NewForConfig(rc); cerr == nil {
+			kubeClient = cs
+		} else {
+			log.Printf("kubernetes client unavailable: %v", cerr)
+		}
+	} else {
+		log.Printf("kubernetes in-cluster config unavailable: %v", rerr)
+	}
+	nodeAgentClient := rt.NewHTTPNodeAgentClient(rt.HTTPNodeAgentOptions{
+		BaseURL: *runtimeAgentURL,
+		Port:    *runtimeAgentPort,
+		Token:   *runtimeAgentToken,
+		Kube:    kubeClient,
+	})
+	var podResolver rt.PodResolver
+	if kubeClient != nil {
+		podResolver = rt.NewKubePodResolver(kubeClient)
+	}
+	actorManager := actormanager.New(client, sessionStore, sessionBroker, actormanager.Config{
+		Pool:                  cfg.pool,
+		Namespace:             cfg.namespace,
+		ClaimTTL:              30 * time.Minute,
+		TurnTimeout:           cfg.jobTimeout,
+		IdleTTL:               *actorIdleTTL,
+		ReapInterval:          *actorReapInterval,
+		Pools:                 pools,
+		DefaultRuntimeClass:   pools.DefaultRuntimeClass(),
+		DefaultFidelity:       pools.DefaultFidelity(),
+		AllowRunc:             pools.AllowRunc(),
+		Harness:               cfg.harness,
+		NodeAgent:             nodeAgentClient,
+		Pods:                  podResolver,
+		Snapshots:             snapshotStore,
+		CheckpointTimeout:     *actorCheckpointTimeout,
+		RestoreTimeout:        *actorRestoreTimeout,
+		SnapshotKeep:          *actorSnapshotKeep,
+		SnapshotStaleTTL:      *snapshotStaleTTL,
+		SnapshotMaxTotalBytes: *snapshotMaxTotalBytes,
+	})
 	manager := sandboxmanager.New(client, sessionStore, sessionBroker, sandboxmanager.Config{
 		Pool:                  cfg.pool,
 		Namespace:             cfg.namespace,
 		Harness:               cfg.harness,
 		TurnTimeout:           cfg.jobTimeout,
 		ClaimTTL:              30 * time.Minute,
+		Actors:                actorManager,
 		LLMBaseURL:            *llmURL,
 		Issuer:                llmIssuer,
 		LLMTokenTTL:           *llmTokenTTL,
@@ -375,6 +461,11 @@ func main() {
 		sapi.Directory = directoryStore
 		sapi.Workspaces = workspaceStore
 		sapi.Snapshots = snapshotStore
+		sapi.Pools = pools
+		sapi.DefaultRuntimeClass = pools.DefaultRuntimeClass()
+		sapi.DefaultFidelity = pools.DefaultFidelity()
+		sapi.AllowRunc = pools.AllowRunc()
+		sapi.Harness = cfg.harness
 		sessionHandler = auth.Middleware(authenticator)(sapi.TenantMiddleware(sapi.Handler()))
 		// The legacy /v1/jobs routes above are more specific and still win.
 		mux.Handle("/v1/", sessionHandler)
@@ -417,6 +508,42 @@ func main() {
 			}
 		}()
 	}
+	if *actorReapInterval > 0 {
+		runAsLeader(ctx, sessionStore, "ccs-actor-reaper", func(lctx context.Context) {
+			ticker := time.NewTicker(*actorReapInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-lctx.Done():
+					return
+				case <-ticker.C:
+				}
+				rctx, cancel := context.WithTimeout(lctx, 30*time.Second)
+				actorManager.Reap(rctx)
+				cancel()
+			}
+		})
+	}
+	if *snapshotGCInterval > 0 {
+		runAsLeader(ctx, sessionStore, "ccs-snapshot-gc", func(lctx context.Context) {
+			runOnce := func() {
+				gctx, cancel := context.WithTimeout(lctx, 2*time.Minute)
+				actorManager.ReapSnapshots(gctx)
+				cancel()
+			}
+			runOnce()
+			ticker := time.NewTicker(*snapshotGCInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-lctx.Done():
+					return
+				case <-ticker.C:
+					runOnce()
+				}
+			}
+		})
+	}
 	if *workspaceGCInterval > 0 {
 		maint := maintenance.Deps{
 			Store: sessionStore, Workspaces: workspaceStore,
@@ -453,8 +580,13 @@ func main() {
 
 	ready.Store(true)
 	go func() {
-		log.Printf("gateway listening on %s (pool=%s ns=%s maxConcurrent=%d)",
-			cfg.addr, cfg.pool, cfg.namespace, cfg.maxConcurrent)
+		poolNames := make([]string, 0)
+		for _, p := range pools.Pools() {
+			poolNames = append(poolNames, p.RuntimeClass+"/"+p.Mode+"/"+p.HarnessType+"="+p.Name)
+		}
+		log.Printf("gateway listening on %s (pool=%s ns=%s maxConcurrent=%d defaultRuntime=%s defaultFidelity=%s allowRunc=%v pools=[%s])",
+			cfg.addr, cfg.pool, cfg.namespace, cfg.maxConcurrent,
+			pools.DefaultRuntimeClass(), pools.DefaultFidelity(), pools.AllowRunc(), strings.Join(poolNames, ", "))
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("listen: %v", err)
 		}

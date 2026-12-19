@@ -6,6 +6,7 @@ package store
 import (
 	"context"
 	"errors"
+	"sort"
 	"time"
 
 	"gateway/contracts"
@@ -16,12 +17,108 @@ var (
 	ErrConflict = errors.New("store: version conflict")
 )
 
+// Worker status values.
+const (
+	WorkerStatusActive   = "active"
+	WorkerStatusDraining = "draining"
+	WorkerStatusReleased = "released"
+)
+
+// Worker is a claimed warm-pool Sandbox Pod hosting an actor. Rows are kept
+// after release for audit; only status=active rows participate in assignment.
+type Worker struct {
+	ID                       string
+	TenantID                 string
+	Pool                     string
+	ClaimName                string
+	SandboxName              string
+	PodName                  string
+	PodFQDN                  string
+	LeaseID                  string
+	Status                   string
+	ActorID                  string
+	FencingToken             int64
+	RuntimeClass             string
+	RuntimeVersion           string
+	RuntimeMode              string
+	NodeName                 string
+	RuntimeSandboxID         string
+	HydratedWorkspaceVersion int64
+	AssignedAt               *time.Time
+	ClaimExpiresAt           *time.Time
+	ExpiresAt                *time.Time
+	ReleasedAt               *time.Time
+	CreatedAt                time.Time
+	UpdatedAt                time.Time
+}
+
+// ActorSnapshot is one immutable multi-fidelity actor snapshot (rootfs or
+// memory). It indexes objects stored in RustFS/S3; the manifest itself is
+// fetched from ManifestURI.
+type ActorSnapshot struct {
+	ID                         string
+	TenantID                   string
+	ActorID                    string
+	SessionID                  string
+	ParentSnapshotID           string
+	Fidelity                   string
+	Status                     string
+	RuntimeClass               string
+	RuntimeVersion             string
+	Arch                       string
+	ImageDigest                string
+	BuildTag                   string
+	SandboxConfigHash          string
+	WorkspaceID                string
+	WorkspaceVersionAtCapture  int64
+	CheckpointVersionAtCapture int64
+	ManifestURI                string
+	SizeBytes                  int64
+	CreatedAt                  time.Time
+	UpdatedAt                  time.Time
+}
+
+// GoldenSnapshot is an immutable pre-baked snapshot for an Agent template.
+type GoldenSnapshot struct {
+	ID                string
+	TenantID          string
+	AgentID           string
+	Fidelity          string
+	Status            string
+	RuntimeClass      string
+	RuntimeVersion    string
+	Arch              string
+	ImageDigest       string
+	BuildTag          string
+	SandboxConfigHash string
+	ManifestURI       string
+	SizeBytes         int64
+	CreatedAt         time.Time
+	UpdatedAt         time.Time
+}
+
+// Snapshot status values.
+const (
+	SnapshotStatusCreating    = "creating"
+	SnapshotStatusReady       = "ready"
+	SnapshotStatusInvalidated = "invalidated"
+	SnapshotStatusDeleted     = "deleted"
+)
+
+// Worker runtime mode values.
+const (
+	RuntimeModeNative = "native"
+	RuntimeModeHolder = "holder"
+)
+
 // Snapshot is one immutable workspace or harness-checkpoint version.
 type Snapshot struct {
 	ID           string
 	TenantID     string
 	SessionID    string
+	ActorID      string
 	Kind         string // workspace | checkpoint
+	Fidelity     string // volumes | rootfs | memory
 	HarnessType  string
 	Version      int64
 	S3URI        string
@@ -196,6 +293,122 @@ type Store interface {
 	UsageTotalsSince(ctx context.Context, tenantID string, since time.Time) (contracts.UsageTotals, error)
 	AppendAudit(ctx context.Context, e contracts.AuditEntry) error
 	ListAudit(ctx context.Context, tenantID string, limit int) ([]contracts.AuditEntry, error)
+
+	// Actor / worker lifecycle (actor abstraction).
+	CreateActor(ctx context.Context, a contracts.Actor) error
+	GetActor(ctx context.Context, tenantID, actorID string) (contracts.Actor, error)
+	GetActorBySession(ctx context.Context, tenantID, sessionID string) (contracts.Actor, error)
+	UpdateActorState(ctx context.Context, tenantID, actorID string, status contracts.ActorStatus, workerID, workspaceID string, idleSince, suspendedAt *time.Time) error
+	// CASBeginResume atomically moves an actor to resuming. When expectWorkerID
+	// is non-empty it only succeeds from running+idle (warm reuse); otherwise
+	// it only succeeds from suspended/failed (fresh resume).
+	CASBeginResume(ctx context.Context, tenantID, actorID, expectWorkerID string) (bool, error)
+	// CASBeginSuspend atomically moves an actor to suspending. When
+	// expectIdleSince is non-nil it only succeeds from running with that exact
+	// idle_since (idle reaper); otherwise from running/resuming with matching
+	// worker (or any worker when expectWorkerID is empty).
+	CASBeginSuspend(ctx context.Context, tenantID, actorID, expectWorkerID string, expectIdleSince *time.Time) (bool, error)
+	MarkActorIdle(ctx context.Context, tenantID, actorID, workerID, workspaceID string, idleSince time.Time) error
+	MarkActorSuspended(ctx context.Context, tenantID, actorID string) error
+	MarkActorFailed(ctx context.Context, tenantID, actorID string) error
+	ListIdleActors(ctx context.Context, before time.Time) ([]contracts.Actor, error)
+	// ListStaleActors returns actors stuck in resuming/suspending since before.
+	ListStaleActors(ctx context.Context, before time.Time) ([]contracts.Actor, error)
+	// ListStaleActorsByStatus returns actors in status whose updated_at is
+	// before the cutoff (used for stale resuming/suspending recovery).
+	ListStaleActorsByStatus(ctx context.Context, status contracts.ActorStatus, before time.Time) ([]contracts.Actor, error)
+	// BackfillLegacyActorRuntimeClass migrates actors created before 0012
+	// (runtime_class='runc' by column default) to the platform default class.
+	BackfillLegacyActorRuntimeClass(ctx context.Context, runtimeClass string) (int64, error)
+	// UpdateActorRuntime pins a new runtime class/fidelity/config on one actor.
+	// When invalidateSnapshot is true it clears last_snapshot_id/fidelity and
+	// marks the superseded snapshot invalidated.
+	UpdateActorRuntime(ctx context.Context, tenantID, actorID, runtimeClass, fidelity string, cfg contracts.SandboxConfig, invalidateSnapshot bool) error
+
+	// Multi-fidelity actor snapshots and golden template snapshots.
+	CreateActorSnapshot(ctx context.Context, s ActorSnapshot) error
+	GetActorSnapshot(ctx context.Context, tenantID, snapshotID string) (ActorSnapshot, error)
+	UpdateActorSnapshotStatus(ctx context.Context, tenantID, snapshotID, status, manifestURI string, sizeBytes int64) error
+	ListActorSnapshots(ctx context.Context, tenantID, actorID string, limit int) ([]ActorSnapshot, error)
+	ListPrunableActorSnapshots(ctx context.Context, keepPerActor int, staleBefore time.Time) ([]ActorSnapshot, error)
+	ListCreatingActorSnapshots(ctx context.Context, before time.Time) ([]ActorSnapshot, error)
+	ListAllActorSnapshots(ctx context.Context) ([]ActorSnapshot, error)
+	MarkActorSuspendedWithSnapshot(ctx context.Context, tenantID, actorID, snapshotID, fidelity string, wsVersion int64) error
+	CreateGoldenSnapshot(ctx context.Context, g GoldenSnapshot) error
+	GetGoldenSnapshot(ctx context.Context, tenantID, goldenID string) (GoldenSnapshot, error)
+	UpdateGoldenSnapshotStatus(ctx context.Context, tenantID, goldenID, status, manifestURI string, sizeBytes int64) error
+	SetAgentGoldenSnapshot(ctx context.Context, tenantID, agentID, goldenID string) error
+
+	CreateWorker(ctx context.Context, w Worker) error
+	GetWorker(ctx context.Context, tenantID, workerID string) (Worker, error)
+	GetActiveWorkerForActor(ctx context.Context, tenantID, actorID string) (Worker, error)
+	UpdateWorker(ctx context.Context, tenantID, workerID string, sandboxName, podName, podFQDN string, claimExpiresAt *time.Time, assignedAt *time.Time) error
+	UpdateWorkerLease(ctx context.Context, tenantID, workerID string, expiresAt time.Time, fencingToken int64) error
+	UpdateWorkerHydratedWorkspace(ctx context.Context, tenantID, workerID string, wsVersion int64) error
+	ReleaseWorker(ctx context.Context, tenantID, workerID string) error
+	ListExpiredWorkers(ctx context.Context, now time.Time) ([]Worker, error)
+}
+
+// prunableActorSnapshots computes GC candidates shared by the Postgres and
+// memory stores. protected holds snapshot IDs referenced by actors.last_snapshot_id;
+// parent_snapshot_id references are added here. At most keepPerActor newest
+// ready snapshots per actor are kept (by created_at DESC, id DESC). Snapshots
+// older than staleBefore are eligible; a zero staleBefore means no time filter.
+func prunableActorSnapshots(all []ActorSnapshot, protected map[string]bool, keepPerActor int, staleBefore time.Time) []ActorSnapshot {
+	prot := map[string]bool{}
+	for id, v := range protected {
+		if v {
+			prot[id] = true
+		}
+	}
+	for _, s := range all {
+		if s.ParentSnapshotID != "" {
+			prot[s.ParentSnapshotID] = true
+		}
+	}
+	if keepPerActor < 0 {
+		keepPerActor = 0
+	}
+	readyByActor := map[string][]ActorSnapshot{}
+	for _, s := range all {
+		if s.Status == SnapshotStatusReady {
+			readyByActor[s.ActorID] = append(readyByActor[s.ActorID], s)
+		}
+	}
+	kept := map[string]bool{}
+	for _, list := range readyByActor {
+		sort.Slice(list, func(i, j int) bool {
+			if !list[i].CreatedAt.Equal(list[j].CreatedAt) {
+				return list[i].CreatedAt.After(list[j].CreatedAt)
+			}
+			return list[i].ID > list[j].ID
+		})
+		for i := 0; i < len(list) && i < keepPerActor; i++ {
+			kept[list[i].ID] = true
+		}
+	}
+	var out []ActorSnapshot
+	for _, s := range all {
+		if s.Status == SnapshotStatusDeleted || prot[s.ID] || kept[s.ID] {
+			continue
+		}
+		switch s.Status {
+		case SnapshotStatusReady, SnapshotStatusCreating, SnapshotStatusInvalidated:
+		default:
+			continue
+		}
+		if !staleBefore.IsZero() && !s.CreatedAt.Before(staleBefore) && !s.UpdatedAt.Before(staleBefore) {
+			continue
+		}
+		out = append(out, s)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.Before(out[j].CreatedAt)
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out
 }
 
 func key(tenantID, sessionID string) string { return tenantID + "/" + sessionID }

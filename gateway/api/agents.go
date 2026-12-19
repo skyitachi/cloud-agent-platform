@@ -11,11 +11,14 @@ import (
 )
 
 type agentRequest struct {
-	Name         *string           `json:"name"`
-	HarnessType  *string           `json:"harness_type"`
-	Model        *string           `json:"model"`
-	SystemPrompt *string           `json:"system_prompt"`
-	Policy       *contracts.Policy `json:"policy"`
+	Name            *string                  `json:"name"`
+	HarnessType     *string                  `json:"harness_type"`
+	Model           *string                  `json:"model"`
+	SystemPrompt    *string                  `json:"system_prompt"`
+	Policy          *contracts.Policy        `json:"policy"`
+	RuntimeClass    *string                  `json:"runtime_class"`
+	DefaultFidelity *string                  `json:"default_fidelity"`
+	SandboxConfig   *contracts.SandboxConfig `json:"sandbox_config"`
 }
 
 func (a *API) createAgent(w http.ResponseWriter, r *http.Request) {
@@ -63,6 +66,19 @@ func (a *API) createAgent(w http.ResponseWriter, r *http.Request) {
 	if req.Policy != nil {
 		agent.Policy = *req.Policy
 	}
+	if req.RuntimeClass != nil {
+		agent.RuntimeClass = strings.TrimSpace(*req.RuntimeClass)
+	}
+	if req.DefaultFidelity != nil {
+		agent.DefaultFidelity = strings.TrimSpace(*req.DefaultFidelity)
+	}
+	if req.SandboxConfig != nil {
+		agent.SandboxConfig = *req.SandboxConfig
+	}
+	if err := validateAgentRuntime(a.poolRegistry(), harness, agent.RuntimeClass, agent.DefaultFidelity, agent.SandboxConfig); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	if err := a.Directory.CreateAgent(r.Context(), agent); err != nil {
 		if errors.Is(err, store.ErrConflict) {
 			writeErr(w, http.StatusConflict, "agent id conflict")
@@ -71,7 +87,10 @@ func (a *API) createAgent(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "create agent: "+err.Error())
 		return
 	}
-	a.audit(r, p, "agent.create", agent.ID, map[string]any{"name": agent.Name, "harness_type": agent.HarnessType})
+	a.audit(r, p, "agent.create", agent.ID, map[string]any{
+		"name": agent.Name, "harness_type": agent.HarnessType,
+		"runtime_class": agent.RuntimeClass, "default_fidelity": agent.DefaultFidelity,
+	})
 	writeJSON(w, http.StatusCreated, map[string]any{"agent": agent})
 }
 
@@ -121,6 +140,19 @@ func (a *API) updateAgent(w http.ResponseWriter, r *http.Request) {
 	if req.Policy != nil {
 		agent.Policy = *req.Policy
 	}
+	if req.RuntimeClass != nil {
+		agent.RuntimeClass = strings.TrimSpace(*req.RuntimeClass)
+	}
+	if req.DefaultFidelity != nil {
+		agent.DefaultFidelity = strings.TrimSpace(*req.DefaultFidelity)
+	}
+	if req.SandboxConfig != nil {
+		agent.SandboxConfig = *req.SandboxConfig
+	}
+	if err := validateAgentRuntime(a.poolRegistry(), agent.HarnessType, agent.RuntimeClass, agent.DefaultFidelity, agent.SandboxConfig); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	if err := a.Directory.UpdateAgent(r.Context(), agent); err != nil {
 		writeErr(w, http.StatusInternalServerError, "update agent: "+err.Error())
 		return
@@ -128,7 +160,10 @@ func (a *API) updateAgent(w http.ResponseWriter, r *http.Request) {
 	if updated, err := a.Directory.GetAgent(r.Context(), p.TenantID, id); err == nil {
 		agent = updated
 	}
-	a.audit(r, p, "agent.update", agent.ID, map[string]any{"name": agent.Name, "model": agent.Model, "harness_type": agent.HarnessType})
+	a.audit(r, p, "agent.update", agent.ID, map[string]any{
+		"name": agent.Name, "model": agent.Model, "harness_type": agent.HarnessType,
+		"runtime_class": agent.RuntimeClass, "default_fidelity": agent.DefaultFidelity,
+	})
 	writeJSON(w, http.StatusOK, map[string]any{"agent": agent})
 }
 

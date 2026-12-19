@@ -27,6 +27,7 @@ import (
 
 	agentsandbox "sigs.k8s.io/agent-sandbox/clients/go/sandbox"
 
+	actormanager "gateway/actor"
 	"gateway/broker"
 	"gateway/contracts"
 	"gateway/llmproxy"
@@ -36,12 +37,37 @@ import (
 	"gateway/workspace"
 )
 
+// ActorLifecycle is implemented by gateway/actor.Manager. When set, the
+// manager delegates sandbox claim/reuse/suspend to the actor abstraction.
+type ActorLifecycle interface {
+	ResumeForTurn(ctx context.Context, sess contracts.Session, turnID, workspaceID string) (actormanager.ResumeResult, error)
+	AfterTurn(ctx context.Context, a contracts.Actor, w store.Worker, sb *agentsandbox.Sandbox, committed bool, committedWSVersion, committedCPVersion int64)
+}
+
+// SuspendWarmIdleActor delegates pre-PATCH warm-actor suspension to the actor
+// lifecycle manager so the live Holder sandbox and claim are properly released
+// (instead of the store-only fallback path).
+func (m *Manager) SuspendWarmIdleActor(ctx context.Context, tenantID, actorID string, allowCheckpoint bool) error {
+	type warmSuspender interface {
+		SuspendWarmIdleActor(ctx context.Context, tenantID, actorID string, allowCheckpoint bool) error
+	}
+	s, ok := m.cfg.Actors.(warmSuspender)
+	if !ok {
+		return fmt.Errorf("actor lifecycle manager does not support warm suspend")
+	}
+	return s.SuspendWarmIdleActor(ctx, tenantID, actorID, allowCheckpoint)
+}
+
 type Config struct {
 	Pool        string
 	Namespace   string
 	Harness     string
 	TurnTimeout time.Duration
 	ClaimTTL    time.Duration
+
+	// Actors, when set, owns the sandbox claim/reuse/suspend lifecycle.
+	// Nil keeps the legacy per-turn claim/release behavior.
+	Actors ActorLifecycle
 
 	// LLMBaseURL is the proxy URL the sandbox should use. Empty disables
 	// per-turn LLM binding (dev/mock).
@@ -503,14 +529,40 @@ func (m *Manager) runTurn(tenantID, sessionID, turnID string) {
 	}
 
 	claimStart := time.Now()
-	sb, err := m.client.CreateSandbox(ctx, m.cfg.Pool, m.cfg.Namespace,
-		agentsandbox.WithShutdownAfter(m.cfg.ClaimTTL))
+	var (
+		sb                 *agentsandbox.Sandbox
+		actor              contracts.Actor
+		worker             store.Worker
+		resume             actormanager.ResumeResult
+		committed          bool
+		committedWSVersion int64
+		committedCPVersion int64
+	)
+	if m.cfg.Actors != nil {
+		resume, err = m.cfg.Actors.ResumeForTurn(ctx, sess, turnID, workspaceID)
+		if err == nil {
+			sb = resume.Sandbox
+			actor = resume.Actor
+			worker = resume.Worker
+		}
+	} else {
+		sb, err = m.client.CreateSandbox(ctx, m.cfg.Pool, m.cfg.Namespace,
+			agentsandbox.WithShutdownAfter(m.cfg.ClaimTTL))
+	}
 	metrics.Observe("ccs_sandbox_claim_duration_seconds", "Sandbox claim latency in seconds", time.Since(claimStart).Seconds())
 	if err != nil {
 		m.fail(tenantID, sessionID, turnID, "claim sandbox: "+err.Error())
 		return
 	}
-	defer m.release(sb)
+	if m.cfg.Actors != nil {
+		defer func() {
+			actx, acancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer acancel()
+			m.cfg.Actors.AfterTurn(actx, actor, worker, sb, committed, committedWSVersion, committedCPVersion)
+		}()
+	} else {
+		defer m.release(sb)
+	}
 	runtimeURL := runtimeBaseURL(sb)
 	if runtimeURL != "" {
 		m.setRuntimeURL(turnID, runtimeURL)
@@ -519,7 +571,13 @@ func (m *Manager) runTurn(tenantID, sessionID, turnID string) {
 
 	// Claiming comes after restore in the legacy flow because restore needed a
 	// sandbox handle; hydrate now happens right after the claim.
-	if err := m.hydrate(ctx, sb, sess, workspaceID, turnID, runtimeURL); err != nil {
+	hopts := hydrateOptions{ExpectedWorkspaceVersion: expectedWS}
+	if m.cfg.Actors != nil {
+		hopts.SkipAgentHome = !resume.NeedsAgentHomeHydrate
+		hopts.SkipWorkspaceSync = !resume.NeedsWorkspaceSync
+		hopts.HydratedWorkspaceVersion = resume.HydratedWorkspaceVersion
+	}
+	if err := m.hydrate(ctx, sb, sess, workspaceID, turnID, runtimeURL, hopts); err != nil {
 		m.fail(tenantID, sessionID, turnID, "restore snapshot: "+err.Error())
 		return
 	}
@@ -574,19 +632,30 @@ func (m *Manager) runTurn(tenantID, sessionID, turnID string) {
 	if m.cfg.Workspaces == nil && m.cfg.Snapshots == nil {
 		now := time.Now().UTC()
 		_ = m.store.UpdateTurnStatus(ctx, tenantID, turnID, contracts.TurnDone, &now)
+		committed = true
+		committedWSVersion = expectedWS
+		committedCPVersion = expectedCP
 		return
 	}
 	if m.cfg.Workspaces == nil {
 		if err := m.snapshotAndCommit(ctx, sb, tenantID, sessionID, turnID,
-			outcome.assistantMessageID, expectedWS, expectedCP); err != nil {
+			outcome.assistantMessageID, actor.ID, actor.Fidelity, expectedWS, expectedCP); err != nil {
 			m.fail(tenantID, sessionID, turnID, "snapshot: "+err.Error())
+		} else {
+			committed = true
+			committedWSVersion = expectedWS + 1
+			committedCPVersion = expectedCP + 1
 		}
 		return
 	}
 	if err := m.workspaceCommit(ctx, sb, sess, workspaceID, turnID,
 		outcome.assistantMessageID, outcome.nativeID, harness, model, outcome.usage,
-		expectedWS, expectedCP, lease.FencingToken); err != nil {
+		actor.ID, actor.Fidelity, expectedWS, expectedCP, lease.FencingToken); err != nil {
 		m.fail(tenantID, sessionID, turnID, "snapshot: "+err.Error())
+	} else {
+		committed = true
+		committedWSVersion = expectedWS + 1
+		committedCPVersion = expectedCP + 1
 	}
 }
 
@@ -709,12 +778,26 @@ func (m *Manager) restore(ctx context.Context, sess contracts.Session, workspace
 	return ws.CurrentVersion, expectedCP, nil
 }
 
-func (m *Manager) hydrate(ctx context.Context, sb *agentsandbox.Sandbox, sess contracts.Session, workspaceID, turnID, runtimeURL string) error {
+type hydrateOptions struct {
+	SkipAgentHome            bool
+	SkipWorkspaceSync        bool
+	ExpectedWorkspaceVersion int64
+	HydratedWorkspaceVersion int64
+}
+
+func (m *Manager) hydrate(ctx context.Context, sb *agentsandbox.Sandbox, sess contracts.Session, workspaceID, turnID, runtimeURL string, opts hydrateOptions) error {
 	if m.cfg.Snapshots == nil && m.cfg.Workspaces == nil {
 		return nil
 	}
+	doHome := !opts.SkipAgentHome
+	skipWorkspace := opts.SkipWorkspaceSync && opts.HydratedWorkspaceVersion == opts.ExpectedWorkspaceVersion
+	if !doHome && skipWorkspace {
+		// Warm reuse fast path: /workspace already hydrated to expectedWS and
+		// /agent-home is live in the warm sandbox; no restore needed.
+		return nil
+	}
 	// Session checkpoint (/agent-home): still the legacy per-session tarball.
-	if m.cfg.Snapshots != nil {
+	if m.cfg.Snapshots != nil && doHome {
 		ver, err := m.store.GetSessionVersion(ctx, sess.TenantID, sess.ID)
 		if err == nil && ver.CheckpointSnapshotID != "" {
 			s, err := m.store.GetSnapshot(ctx, sess.TenantID, ver.CheckpointSnapshotID)
@@ -755,10 +838,12 @@ func (m *Manager) hydrate(ctx context.Context, sb *agentsandbox.Sandbox, sess co
 		return err
 	}
 	if m.cfg.Workspaces != nil && ws.CurrentSnapshotID != "" {
-		if err := m.hydrateWorkspaceCAS(ctx, sb, sess, workspaceID, turnID); err != nil {
-			return err
+		if !skipWorkspace {
+			if err := m.hydrateWorkspaceCAS(ctx, sb, sess, workspaceID, turnID); err != nil {
+				return err
+			}
 		}
-	} else if m.cfg.Snapshots != nil {
+	} else if m.cfg.Snapshots != nil && !skipWorkspace {
 		// Legacy pre-workspace-entity workspace snapshot.
 		if ver, err := m.store.GetSessionVersion(ctx, sess.TenantID, sess.ID); err == nil && ver.WorkspaceSnapshotID != "" {
 			s, err := m.store.GetSnapshot(ctx, sess.TenantID, ver.WorkspaceSnapshotID)
@@ -889,7 +974,7 @@ func (m *Manager) dehydrateWorkspaceCAS(ctx context.Context, sb *agentsandbox.Sa
 // workspaceCommit dehydrates the workspace to CAS, materializes the session
 // transcript inside the workspace projection, snapshots /agent-home, and
 // advances the workspace + session versions in one PG transaction.
-func (m *Manager) workspaceCommit(ctx context.Context, sb *agentsandbox.Sandbox, sess contracts.Session, workspaceID, turnID, assistantMessageID, nativeID, harness, model string, usage contracts.Usage, expectedWS, expectedCP, fencingToken int64) error {
+func (m *Manager) workspaceCommit(ctx context.Context, sb *agentsandbox.Sandbox, sess contracts.Session, workspaceID, turnID, assistantMessageID, nativeID, harness, model string, usage contracts.Usage, actorID, fidelity string, expectedWS, expectedCP, fencingToken int64) error {
 	dehy, err := m.dehydrateWorkspaceCAS(ctx, sb, sess, workspaceID, turnID)
 	if err != nil {
 		return err
@@ -994,8 +1079,8 @@ func (m *Manager) workspaceCommit(ctx context.Context, sb *agentsandbox.Sandbox,
 			return fmt.Errorf("store checkpoint: %w", up.err)
 		}
 		checkpoint = &store.Snapshot{
-			TenantID: sess.TenantID, SessionID: sess.ID, Kind: "checkpoint",
-			HarnessType: harness, S3URI: up.uri,
+			TenantID: sess.TenantID, SessionID: sess.ID, ActorID: actorID, Kind: "checkpoint",
+			Fidelity: fidelity, HarnessType: harness, S3URI: up.uri,
 		}
 	}
 
@@ -1156,7 +1241,7 @@ func nonEmpty(s, fallback string) string {
 
 // snapshotAndCommit is the legacy pre-workspace path (used only when
 // Config.Workspaces is nil).
-func (m *Manager) snapshotAndCommit(ctx context.Context, sb *agentsandbox.Sandbox, tenantID, sessionID, turnID, assistantMessageID string, expectedWS, expectedCP int64) error {
+func (m *Manager) snapshotAndCommit(ctx context.Context, sb *agentsandbox.Sandbox, tenantID, sessionID, turnID, assistantMessageID, actorID, fidelity string, expectedWS, expectedCP int64) error {
 	if _, err := sb.Run(ctx, `tar -czf .ccs-ws.tgz --exclude=.ccs-ws.tgz --exclude=.ccs-home.tgz --exclude=.ccs-turn.json -C /workspace .
 tar -czf .ccs-home.tgz -C /agent-home .`, agentsandbox.WithTimeout(2*time.Minute)); err != nil {
 		return fmt.Errorf("tar snapshots: %w", err)
@@ -1193,11 +1278,11 @@ tar -czf .ccs-home.tgz -C /agent-home .`, agentsandbox.WithTimeout(2*time.Minute
 		Status:     contracts.TurnDone,
 		FinishedAt: &now,
 		WorkspaceSnapshot: &store.Snapshot{
-			TenantID: tenantID, SessionID: sessionID, Kind: "workspace", S3URI: wsURI,
+			TenantID: tenantID, SessionID: sessionID, ActorID: actorID, Kind: "workspace", Fidelity: fidelity, S3URI: wsURI,
 		},
 		CheckpointSnapshot: &store.Snapshot{
-			TenantID: tenantID, SessionID: sessionID, Kind: "checkpoint",
-			HarnessType: m.cfg.Harness, S3URI: homeURI,
+			TenantID: tenantID, SessionID: sessionID, ActorID: actorID, Kind: "checkpoint",
+			Fidelity: fidelity, HarnessType: m.cfg.Harness, S3URI: homeURI,
 		},
 		HeadMessageID:             assistantMessageID,
 		ExpectedWorkspaceVersion:  expectedWS,

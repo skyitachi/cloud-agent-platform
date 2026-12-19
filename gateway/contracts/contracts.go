@@ -20,6 +20,50 @@ const (
 	SessionArchived   SessionStatus = "archived"
 )
 
+// ActorStatus is the lifecycle state of an execution actor.
+type ActorStatus string
+
+const (
+	ActorSuspended  ActorStatus = "suspended"
+	ActorResuming   ActorStatus = "resuming"
+	ActorRunning    ActorStatus = "running"
+	ActorSuspending ActorStatus = "suspending"
+	ActorFailed     ActorStatus = "failed"
+)
+
+// Snapshot fidelity. P0 implements rootfs (workspace CAS + /agent-home
+// checkpoint); volumes/memory are reserved for a gVisor/microVM runtime.
+const (
+	FidelityVolumes = "volumes"
+	FidelityRootfs  = "rootfs"
+	FidelityMemory  = "memory"
+)
+
+// Actor is the durable execution identity of a session (1 Session <-> 1 Actor
+// in P0). It owns the worker assignment, lifecycle state machine, and the
+// per-session /agent-home checkpoint. The /workspace body lives in the shared
+// workspace store and is re-synchronized on every resume (rootfs fidelity).
+type Actor struct {
+	ID                   string        `json:"actor_id"`
+	TenantID             string        `json:"tenant_id"`
+	SessionID            string        `json:"session_id"`
+	AgentID              string        `json:"agent_id"`
+	WorkspaceID          string        `json:"workspace_id,omitempty"`
+	Status               ActorStatus   `json:"status"`
+	Fidelity             string        `json:"fidelity"`
+	RuntimeClass         string        `json:"runtime_class"`
+	RuntimeConfig        SandboxConfig `json:"runtime_config,omitempty"`
+	LastSnapshotID       string        `json:"last_snapshot_id,omitempty"`
+	LastSnapshotFidelity string        `json:"last_snapshot_fidelity,omitempty"`
+	LastWorkspaceVersion int64         `json:"last_workspace_version,omitempty"`
+	WorkerID             string        `json:"worker_id,omitempty"`
+	FencingToken         int64         `json:"fencing_token,omitempty"`
+	IdleSince            *time.Time    `json:"idle_since,omitempty"`
+	SuspendedAt          *time.Time    `json:"suspended_at,omitempty"`
+	CreatedAt            time.Time     `json:"created_at"`
+	UpdatedAt            time.Time     `json:"updated_at"`
+}
+
 // Turn status. A turn only ever moves forward.
 type TurnStatus string
 
@@ -68,9 +112,11 @@ type Session struct {
 
 // Turn is one user input plus the agent's execution against it.
 type Turn struct {
-	ID          string     `json:"turn_id"`
-	TenantID    string     `json:"tenant_id"`
-	SessionID   string     `json:"session_id"`
+	ID        string `json:"turn_id"`
+	TenantID  string `json:"tenant_id"`
+	SessionID string `json:"session_id"`
+	// ActorID is the principal (user) that submitted the turn. Execution
+	// actors are the durable agents in the actors table.
 	ActorID     string     `json:"actor_id"`
 	Status      TurnStatus `json:"status"`
 	ClientMsgID string     `json:"client_msg_id,omitempty"`
@@ -126,6 +172,19 @@ const (
 	EventTurnCompleted   = "turn.completed"
 	EventTurnFailed      = "turn.failed"
 	EventTurnCanceled    = "turn.canceled"
+
+	// Actor lifecycle events (emitted by the control plane, not the runtime).
+	EventActorCreated          = "actor.created"
+	EventActorResuming         = "actor.resuming"
+	EventActorResumed          = "actor.resumed"
+	EventActorSuspending       = "actor.suspending"
+	EventActorSuspended        = "actor.suspended"
+	EventActorFailed           = "actor.failed"
+	EventActorCheckpointing    = "actor.checkpointing"
+	EventActorCheckpointed     = "actor.checkpointed"
+	EventActorCheckpointFailed = "actor.checkpoint_failed"
+	EventActorRestoreFallback  = "actor.restore_fallback"
+	EventActorGoldenBaked      = "actor.golden_baked"
 )
 
 // SkillSpec is the platform's standard skill package as seen by a runtime.
@@ -202,15 +261,20 @@ type HarnessAdapter interface {
 // ---- API request/response shapes (control plane) ----
 
 type CreateSessionRequest struct {
-	AgentID     string `json:"agent_id"`
-	Title       string `json:"title,omitempty"`
-	WorkspaceID string `json:"workspace_id,omitempty"`
+	AgentID      string `json:"agent_id"`
+	Title        string `json:"title,omitempty"`
+	WorkspaceID  string `json:"workspace_id,omitempty"`
+	RuntimeClass string `json:"runtime_class,omitempty"`
+	Fidelity     string `json:"fidelity,omitempty"`
 }
 
 type CreateSessionResponse struct {
-	SessionID   string        `json:"session_id"`
-	Status      SessionStatus `json:"status"`
-	WorkspaceID string        `json:"workspace_id,omitempty"`
+	SessionID    string        `json:"session_id"`
+	Status       SessionStatus `json:"status"`
+	WorkspaceID  string        `json:"workspace_id,omitempty"`
+	ActorID      string        `json:"actor_id,omitempty"`
+	RuntimeClass string        `json:"runtime_class,omitempty"`
+	Fidelity     string        `json:"fidelity,omitempty"`
 }
 
 type SubmitTurnRequest struct {

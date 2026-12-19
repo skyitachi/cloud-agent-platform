@@ -107,14 +107,22 @@ func TestSessionLifecycle(t *testing.T) {
 	resp.Body.Close()
 
 	created := createSession(t, srv.URL)
+	if created.ActorID == "" {
+		t.Fatalf("create session response missing actor_id: %+v", created)
+	}
 
 	var got struct {
 		Session  contracts.Session   `json:"session"`
 		Messages []contracts.Message `json:"messages"`
+		Actor    *contracts.Actor    `json:"actor"`
 	}
 	resp = doJSON(t, http.MethodGet, srv.URL+"/v1/sessions/"+created.SessionID, testKey, nil, &got)
 	if resp.StatusCode != http.StatusOK || got.Session.ID != created.SessionID {
 		t.Fatalf("get session = %d, %+v", resp.StatusCode, got)
+	}
+	if got.Actor == nil || got.Actor.ID != created.ActorID || got.Actor.Status != contracts.ActorSuspended ||
+		got.Actor.SessionID != created.SessionID {
+		t.Fatalf("session actor = %+v, want suspended actor %s", got.Actor, created.ActorID)
 	}
 	resp.Body.Close()
 

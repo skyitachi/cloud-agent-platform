@@ -1,0 +1,793 @@
+{
+  "part1": {
+    "ts": "190046",
+    "passed": 79,
+    "failed": 0,
+    "failures": [],
+    "results": [
+      {
+        "ok": true,
+        "msg": "two gateway replicas Running (2)",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "session accepts runtime_class=kata-qemu fidelity=memory with wildcard Holder pool",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "Kata Turn 1 via replica A completed (done)",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "Kata Turn 1 assistant replied M3OK",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "Kata Turn 1 booted on Holder Pod via runtime-agent (rsb=rsb-122d33f56498a23b)",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "Kata Holder Pod IP reachable (10.42.0.18)",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "Kata guest booted real kernel 6.12.13, UID 1000, workspace CAS v1 hydrated",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "Kata markers + UID1000 rootfs add/overwrite/delete written",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "background listener started in Kata guest",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "background listener responds before checkpoint pid=232 counter=2",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "server.mjs PID 1 before checkpoint",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "Kata idle checkpoint -> actor suspended with ready memory snapshot",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "Kata snapshot row ready memory runtime_class=kata-qemu pinned runtime_version",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "Kata events actor.suspending -> checkpointing -> checkpointed -> suspended",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "actor.suspending will_checkpoint=true",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "actor.checkpointed fidelity=memory size=147027385 duration_ms=4435",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "after Kata checkpoint: no active worker row",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "after Kata checkpoint: zero QEMU/cgroups/TAP/QMP/workdirs/claims/state leaks",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "Kata Turn1: manifest schema/runtime_class/runtime_version pinned",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "Kata Turn1: manifest fidelity/image_digest match snapshot",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "Kata Turn1: hardware_profile machine/cpu pinned",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "Kata Turn1: hardware_profile kernel/initrd sha256 pinned",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "Kata Turn1: hardware_profile init/mig/pci pinned",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "Kata Turn1: hardware_profile fixed PCI layout v1 0x4..0x7",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "Kata Turn1: hardware_profile vcpus/memory match actor config",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "Kata Turn1: hardware_profile net_mac fixed",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "Kata Turn1: manifest artifacts include qemu/fs components",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "Kata Turn1: artifact qemu/vm-state.zst present in RustFS (146881412B)",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "Kata Turn1: artifact fs/overlay-home.ext4.zst present in RustFS (116857B)",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "Kata Turn1: artifact fs/rootfs-upper.tar.zst present in RustFS (3467B)",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "Kata Turn1: artifact fs/agent-home.tar.zst present in RustFS (25649B)",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "Kata Turn1: compressed snapshot total 147027385 bytes < 500MiB",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "Kata Turn1: manifest present in RustFS",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "external workspace mutation while Kata suspended v2 -> v5",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "Kata Turn 2 via replica B completed (done)",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "Kata Turn 2 assistant replied M3OK2",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "Kata Turn 2 restored_fidelity=memory reused=false cache_hit=false",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "Kata Turn 2 restored on fresh Holder Pod claude-sandbox-pool-holder-jxm6j (was claude-sandbox-pool-holder-vl225)",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "Kata memory restore preserved markers/rootfs add+overwrite+delete+workspace hydrate",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "Kata background process survived restore same pid/token (counter 2 -> 3)",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "server.mjs PID 1 preserved after Kata restore",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "Kata Turn 2 idle checkpoint produced snapshot 2",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "after Kata Turn 2 checkpoint: zero leaks",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "hardware-mismatch Turn 1 completed",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "hardware-mismatch snapshot created",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "crafted rootfs-upper uploaded to RustFS",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "crafted manifest uploaded to RustFS",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "hardware-mismatch Turn 2 fallback completed (done)",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "hardware mismatch triggered memory->rootfs fallback reason=hardware_profile_mismatch",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "hardware-mismatch restored_fidelity=rootfs",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "hardware-mismatch fallback ran on native Kata pool",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "native Kata rootfs fallback applied whiteout+opaque semantics (motd deleted, common-licenses opaque pruned/new file present)",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "after hardware mismatch fallback cleanup: zero leaks",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "rv-mismatch Turn 1 completed",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "rv-mismatch markers + rootfs mutations written",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "rv-mismatch snapshot created",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "rv-mismatch Turn 2 fallback completed (done)",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "rv mismatch triggered memory->rootfs fallback reason=runtime_version_mismatch",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "rv-mismatch restored_fidelity=rootfs",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "rv-mismatch fallback ran on native Kata pool",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "native Kata rootfs fallback applied real add/overwrite/whiteout (delete .bash_logout) and workspace hydrate",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "after rv mismatch fallback cleanup: zero leaks",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "corrupt-test Turn 1 completed",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "corrupt-test snapshot created",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "RustFS qemu/vm-state.zst corrupted",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "corrupt-test Turn 2 fallback completed (done)",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "corrupt Kata snapshot triggered fallback reason=snapshot_corrupt",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "corrupt-test restored_fidelity=rootfs",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "corrupt fallback ran on native Kata pool",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "corrupt rootfs fallback hydrated workspace c2 and /tmp not restored from rootfs",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "after corrupt fallback cleanup: zero leaks",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "strict-test Turn 1 succeeded",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "strict-test snapshot created",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "strict Kata Turn 2 failed (failed)",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "strict turn.failed carries runtime_version_mismatch",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "strict actor marked failed with actor.failed event",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "strict allow_fallback=false emitted no actor.restore_fallback",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "strict failure leaked no active worker",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "strict allow_fallback=false left zero QEMU/cgroups/TAP/QMP/workdirs/claims leaks",
+        "detail": null
+      }
+    ]
+  },
+  "part2": {
+    "ts": "190913",
+    "passed": 55,
+    "failed": 1,
+    "failures": [
+      "gateway /metrics exposed (200) with ccs_actor_* labels runtime_class=kata-qemu"
+    ],
+    "results": [
+      {
+        "ok": true,
+        "msg": "two gateway replicas Running (2)",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "patch-test session starts gvisor/memory",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "patch-test Turn 1 gvisor completed",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "patch-test gvisor snapshot ready",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "PATCH gvisor/memory -> kata-qemu/memory => 200 (200)",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "PATCH switched actor to kata-qemu/memory and cleared last_snapshot_id",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "PATCH returned invalidated gvisor snapshot id",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "gvisor snapshot marked invalidated after PATCH",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "patch-test Turn 2 on kata-qemu completed (done)",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "next turn after PATCH resumed fresh memory on kata-qemu",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "patch-test Turn 2 worker is kata-qemu Holder",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "patch-test Turn 2 runs real Kata guest 6.12.13 with workspace p1 hydrated",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "patch-test kata snapshot ready",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "PATCH kata-qemu/memory -> gvisor/memory => 200 (200)",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "PATCH switched actor back to gvisor/memory and cleared last_snapshot_id",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "PATCH returned invalidated kata snapshot id",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "kata snapshot marked invalidated after PATCH back",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "patch-test Turn 3 back on gvisor completed (done)",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "next turn after PATCH back resumed fresh memory on gvisor",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "patch-test Turn 3 worker is gvisor Holder",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "patch-test Turn 3 runs gVisor guest 4.19.0-gvisor with workspace p1 hydrated",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "patch-test Turn 3 idle checkpoint cleanup",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "gVisor regression Turn 1 completed",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "gVisor memory Turn 1 uses gvisor Holder",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "gVisor regression guest kernel/workspace ok + markers written",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "gVisor memory snapshot ready",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "gVisor regression Turn 2 completed (done)",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "gVisor Turn 2 restored_fidelity=memory",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "gVisor memory restore preserved markers + hydrated workspace",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "gVisor Turn 2 idle checkpoint created",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "gvisor native rootfs Turn completed (done)",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "gvisor native rootfs used pool claude-sandbox-pool-gvisor",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "gvisor native rootfs kernel/workspace ok",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "kata-qemu native rootfs Turn completed (done)",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "kata-qemu native rootfs used pool claude-sandbox-pool-kata",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "kata-qemu native rootfs kernel/workspace ok",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "warm-test Turn 1 completed",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "warm Kata Holder worker active rsb=rsb-a57545a56ac7fc7d",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "persisted Kata state has qemu/qmp/tap/cgroup/workdir",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "warm Kata QEMU/QMP/cgroup/workdir/TAP all present before agent restart",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "new ccs-runtime-agent pod restarted and reconciled loaded=1 rehydrated=1 (kata-qemu)",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "startup reconcile swept orphan workdir (orphan_workdirs=1)",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "state file retained rehydrated Kata sandbox with same QEMU pid",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "after restart: QEMU/QMP/cgroup/workdir/TAP still present (adopted, not killed)",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "startup orphan sweep removed orphan workdir + qmp socket",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "warm Kata VM still responsive after agent restart (same guest kernel/workspace)",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "warm guest background process untouched by agent restart",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "PATCH runtime_config suspends warm Kata actor after restart (200)",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "after adopted Kata sandbox destroy: zero QEMU/cgroups/TAP/QMP/workdirs/claims/state leaks",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "legacy session GET 200 (id=sess_3daea766dbc6c44f)",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "legacy session GET returns session JSON",
+        "detail": null
+      },
+      {
+        "ok": false,
+        "msg": "gateway /metrics exposed (200) with ccs_actor_* labels runtime_class=kata-qemu",
+        "detail": "{'code': 200, 'len': 7077}"
+      },
+      {
+        "ok": true,
+        "msg": "no node-local snapshot cache mounted or configured (Decision #3)",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "no cache directory under /var/lib/ccs-runtime",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "RustFS PVC remains 20Gi (20Gi)",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "final cluster hygiene: zero leaked QEMU/cgroups/TAP/QMP/workdirs/claims/state",
+        "detail": null
+      }
+    ]
+  },
+  "part3": {
+    "ts": "191221",
+    "passed": 9,
+    "failed": 1,
+    "failures": [
+      "gateway leader logs show snapshot GC deletion"
+    ],
+    "results": [
+      {
+        "ok": true,
+        "msg": "GC sanity setup: main actor has latest snap2 + older ready snap1",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "GC deleted aged Kata memory snapshot older than stale-ttl (keep=1)",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "GC removed aged Kata snapshot S3 manifest/objects",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "GC cleaned orphaned creating row older than 10m",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "latest/protected Kata snapshot retained",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "ready actor snapshot bytes within 10Gi watermark",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "RustFS PVC remains 20Gi (20Gi)",
+        "detail": null
+      },
+      {
+        "ok": false,
+        "msg": "gateway leader logs show snapshot GC deletion",
+        "detail": "[]"
+      },
+      {
+        "ok": true,
+        "msg": "gateway /metrics exposed on replica with ccs_actor_* Kata labels",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "final hygiene after GC: zero leaked QEMU/cgroups/TAP/QMP/workdirs/claims/state",
+        "detail": null
+      }
+    ]
+  },
+  "final_consolidated": {
+    "ts": "191520",
+    "passed": 6,
+    "failed": 0,
+    "failures": [],
+    "results": [
+      {
+        "ok": true,
+        "msg": "runtime-agent /v1/runtime/info pinned Kata version + supports_memory both true",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "gateway /metrics exposed on replicas with ccs_actor_* Kata labels",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "legacy session GET 200 valid JSON (id=sess_3daea766dbc6c44f)",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "GC deleted aged Kata snapshot and retained latest",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "GC removed aged snapshot S3 manifest",
+        "detail": null
+      },
+      {
+        "ok": true,
+        "msg": "final consolidated hygiene: zero leaks",
+        "detail": null
+      }
+    ]
+  }
+}

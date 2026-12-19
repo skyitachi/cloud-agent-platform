@@ -115,6 +115,58 @@ func (a *API) forkSession(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "fork session: "+err.Error())
 		return
 	}
+	now := a.now()
+	forkActor := contracts.Actor{
+		ID:          "act_" + store.NewID()[:16],
+		TenantID:    p.TenantID,
+		SessionID:   sess.ID,
+		AgentID:     sess.AgentID,
+		WorkspaceID: sess.WorkspaceID,
+		Status:      contracts.ActorSuspended,
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}
+	if srcActor, aerr := a.Store.GetActorBySession(r.Context(), p.TenantID, src.ID); aerr == nil {
+		forkActor.RuntimeClass = srcActor.RuntimeClass
+		forkActor.Fidelity = srcActor.Fidelity
+		forkActor.RuntimeConfig = srcActor.RuntimeConfig
+		forkActor.LastSnapshotID = srcActor.LastSnapshotID
+		forkActor.LastSnapshotFidelity = srcActor.LastSnapshotFidelity
+		forkActor.LastWorkspaceVersion = srcActor.LastWorkspaceVersion
+	} else if !errors.Is(aerr, store.ErrNotFound) {
+		writeErr(w, http.StatusInternalServerError, "get source actor: "+aerr.Error())
+		return
+	}
+	if forkActor.RuntimeClass == "" || forkActor.Fidelity == "" {
+		agent, aerr := a.sessionAgent(r.Context(), p.TenantID, sess.AgentID)
+		if aerr != nil && !errors.Is(aerr, store.ErrNotFound) {
+			writeErr(w, http.StatusInternalServerError, "get agent: "+aerr.Error())
+			return
+		}
+		harness := strings.TrimSpace(agent.HarnessType)
+		if harness == "" {
+			harness = a.defaultHarness()
+		}
+		rc, fid, rerr := resolveSessionRuntime(a.poolRegistry(), harness,
+			agent.RuntimeClass, agent.DefaultFidelity, "", "", agent.SandboxConfig)
+		if rerr != nil {
+			writeErr(w, http.StatusBadRequest, rerr.Error())
+			return
+		}
+		if forkActor.RuntimeClass == "" {
+			forkActor.RuntimeClass = rc
+		}
+		if forkActor.Fidelity == "" {
+			forkActor.Fidelity = fid
+		}
+		if forkActor.RuntimeConfig == (contracts.SandboxConfig{}) {
+			forkActor.RuntimeConfig = agent.SandboxConfig
+		}
+	}
+	if err := a.Store.CreateActor(r.Context(), forkActor); err != nil {
+		writeErr(w, http.StatusInternalServerError, "create actor: "+err.Error())
+		return
+	}
 	if a.Directory != nil {
 		if err := a.Directory.UpsertSessionMember(r.Context(), contracts.SessionMember{
 			TenantID: p.TenantID, SessionID: sess.ID, UserID: p.UserID, Role: "owner",
@@ -124,10 +176,12 @@ func (a *API) forkSession(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	a.audit(r, p, "session.fork", sess.ID, map[string]any{
-		"source_session_id": src.ID, "workspace_id": sess.WorkspaceID,
+		"source_session_id": src.ID, "workspace_id": sess.WorkspaceID, "actor_id": forkActor.ID,
+		"runtime_class": forkActor.RuntimeClass, "fidelity": forkActor.Fidelity,
 	})
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"session_id": sess.ID, "status": sess.Status,
 		"workspace_id": sess.WorkspaceID, "title": sess.Title,
+		"actor_id": forkActor.ID, "runtime_class": forkActor.RuntimeClass, "fidelity": forkActor.Fidelity,
 	})
 }

@@ -20,6 +20,12 @@ type Store interface {
 	Delete(ctx context.Context, uri string) error
 }
 
+// PrefixDeleter is implemented by snapshot stores that can remove all objects
+// under a directory-style URI prefix (used by actor snapshot GC).
+type PrefixDeleter interface {
+	DeletePrefix(ctx context.Context, prefixURI string) error
+}
+
 // Local stores snapshots under a directory on the control-plane host.
 type Local struct {
 	dir string
@@ -129,6 +135,25 @@ func (l *Local) Delete(_ context.Context, uri string) error {
 		return fmt.Errorf("snapshot: uri escapes root")
 	}
 	if err := os.Remove(full); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
+// DeletePrefix removes every object under prefixURI (a file:// directory URI).
+func (l *Local) DeletePrefix(_ context.Context, prefixURI string) error {
+	const prefix = "file://"
+	if !strings.HasPrefix(prefixURI, prefix) {
+		return fmt.Errorf("snapshot: unsupported uri %q", prefixURI)
+	}
+	full, err := filepath.Abs(strings.TrimPrefix(prefixURI, prefix))
+	if err != nil {
+		return err
+	}
+	if full != l.dir && !strings.HasPrefix(full, l.dir+string(os.PathSeparator)) {
+		return fmt.Errorf("snapshot: uri escapes root")
+	}
+	if err := os.RemoveAll(full); err != nil && !os.IsNotExist(err) {
 		return err
 	}
 	return nil

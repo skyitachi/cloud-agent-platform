@@ -183,10 +183,11 @@ func (p *Postgres) RemoveMember(ctx context.Context, tenantID, userID string) er
 
 func scanAgent(row interface{ Scan(dest ...any) error }) (contracts.Agent, error) {
 	var a contracts.Agent
-	var model, systemPrompt pgtype.Text
-	var policyRaw []byte
+	var model, systemPrompt, goldenSnapshotID pgtype.Text
+	var policyRaw, sandboxConfigRaw []byte
 	if err := row.Scan(&a.ID, &a.TenantID, &a.Name, &a.HarnessType, &model,
-		&systemPrompt, &policyRaw, &a.CreatedAt, &a.UpdatedAt); err != nil {
+		&systemPrompt, &policyRaw, &a.RuntimeClass, &a.DefaultFidelity,
+		&sandboxConfigRaw, &goldenSnapshotID, &a.CreatedAt, &a.UpdatedAt); err != nil {
 		return a, err
 	}
 	if model.Valid {
@@ -198,13 +199,21 @@ func scanAgent(row interface{ Scan(dest ...any) error }) (contracts.Agent, error
 	if len(policyRaw) > 0 {
 		_ = json.Unmarshal(policyRaw, &a.Policy)
 	}
+	if len(sandboxConfigRaw) > 0 {
+		_ = json.Unmarshal(sandboxConfigRaw, &a.SandboxConfig)
+	}
+	if goldenSnapshotID.Valid {
+		a.GoldenSnapshotID = goldenSnapshotID.String
+	}
 	return a, nil
 }
 
 func (p *Postgres) ListAgents(ctx context.Context, tenantID string) ([]contracts.Agent, error) {
 	rows, err := p.pool.Query(ctx, `
 		SELECT id, tenant_id, name, harness_type, model, system_prompt,
-		       COALESCE(policy_json, '{}'::jsonb), created_at, updated_at
+		       COALESCE(policy_json, '{}'::jsonb), runtime_class, default_fidelity,
+		       COALESCE(sandbox_config_json, '{}'::jsonb), golden_snapshot_id,
+		       created_at, updated_at
 		FROM agents WHERE tenant_id=$1 ORDER BY name`, tenantID)
 	if err != nil {
 		return nil, err
@@ -224,7 +233,9 @@ func (p *Postgres) ListAgents(ctx context.Context, tenantID string) ([]contracts
 func (p *Postgres) GetAgent(ctx context.Context, tenantID, agentID string) (contracts.Agent, error) {
 	a, err := scanAgent(p.pool.QueryRow(ctx, `
 		SELECT id, tenant_id, name, harness_type, model, system_prompt,
-		       COALESCE(policy_json, '{}'::jsonb), created_at, updated_at
+		       COALESCE(policy_json, '{}'::jsonb), runtime_class, default_fidelity,
+		       COALESCE(sandbox_config_json, '{}'::jsonb), golden_snapshot_id,
+		       created_at, updated_at
 		FROM agents WHERE tenant_id=$1 AND id=$2`, tenantID, agentID))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return a, store.ErrNotFound
@@ -243,11 +254,16 @@ func (p *Postgres) CreateAgent(ctx context.Context, a contracts.Agent) error {
 	if err != nil {
 		return err
 	}
+	sandboxConfig, err := json.Marshal(a.SandboxConfig)
+	if err != nil {
+		return err
+	}
 	_, err = p.pool.Exec(ctx, `
-		INSERT INTO agents (id, tenant_id, name, harness_type, model, system_prompt, policy_json, created_at, updated_at)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+		INSERT INTO agents (id, tenant_id, name, harness_type, model, system_prompt, policy_json, runtime_class, default_fidelity, sandbox_config_json, golden_snapshot_id, created_at, updated_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
 		a.ID, a.TenantID, a.Name, a.HarnessType, textOrNilDir(a.Model),
-		textOrNilDir(a.SystemPrompt), policy, a.CreatedAt, a.UpdatedAt)
+		textOrNilDir(a.SystemPrompt), policy, a.RuntimeClass, a.DefaultFidelity,
+		sandboxConfig, textOrNilDir(a.GoldenSnapshotID), a.CreatedAt, a.UpdatedAt)
 	if err != nil {
 		if pgErr, ok := err.(interface{ SQLState() string }); ok && pgErr.SQLState() == "23505" {
 			return store.ErrConflict
@@ -261,12 +277,19 @@ func (p *Postgres) UpdateAgent(ctx context.Context, a contracts.Agent) error {
 	if err != nil {
 		return err
 	}
+	sandboxConfig, err := json.Marshal(a.SandboxConfig)
+	if err != nil {
+		return err
+	}
 	tag, err := p.pool.Exec(ctx, `
 		UPDATE agents
-		SET name=$3, harness_type=$4, model=$5, system_prompt=$6, policy_json=$7, updated_at=now()
+		SET name=$3, harness_type=$4, model=$5, system_prompt=$6, policy_json=$7,
+		    runtime_class=$8, default_fidelity=$9, sandbox_config_json=$10,
+		    golden_snapshot_id=$11, updated_at=now()
 		WHERE tenant_id=$1 AND id=$2`,
 		a.TenantID, a.ID, a.Name, a.HarnessType, textOrNilDir(a.Model),
-		textOrNilDir(a.SystemPrompt), policy)
+		textOrNilDir(a.SystemPrompt), policy, a.RuntimeClass, a.DefaultFidelity,
+		sandboxConfig, textOrNilDir(a.GoldenSnapshotID))
 	if err != nil {
 		return err
 	}

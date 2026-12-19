@@ -16,6 +16,7 @@ import (
 	"gateway/broker"
 	"gateway/contracts"
 	"gateway/directory"
+	"gateway/runtime"
 	"gateway/snapshot"
 	"gateway/store"
 	wsstore "gateway/workspace"
@@ -36,6 +37,12 @@ type API struct {
 	Snapshots  snapshot.Store
 	Dispatcher Dispatcher
 	Now        func() time.Time
+
+	Pools               *runtime.PoolRegistry
+	DefaultRuntimeClass string
+	DefaultFidelity     string
+	AllowRunc           bool
+	Harness             string
 }
 
 func New(s store.Store, b broker.Broker) *API {
@@ -89,6 +96,7 @@ func (a *API) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/sessions", a.listSessions)
 	mux.HandleFunc("POST /v1/sessions", a.createSession)
 	mux.HandleFunc("GET /v1/sessions/{id}", a.getSession)
+	mux.HandleFunc("PATCH /v1/sessions/{id}/actor", a.updateSessionActor)
 	mux.HandleFunc("POST /v1/sessions/{id}/turns", a.submitTurn)
 	mux.HandleFunc("GET /v1/sessions/{id}/events", a.events)
 	mux.HandleFunc("POST /v1/sessions/{id}/interrupt", a.interrupt)
@@ -120,6 +128,26 @@ func (a *API) createSession(w http.ResponseWriter, r *http.Request) {
 	}
 	if strings.TrimSpace(req.AgentID) == "" {
 		writeErr(w, http.StatusBadRequest, "agent_id is required")
+		return
+	}
+	agent, err := a.sessionAgent(r.Context(), p.TenantID, req.AgentID)
+	if errors.Is(err, store.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "agent not found")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "get agent: "+err.Error())
+		return
+	}
+	harness := strings.TrimSpace(agent.HarnessType)
+	if harness == "" {
+		harness = a.defaultHarness()
+	}
+	reg := a.poolRegistry()
+	resolvedRC, resolvedFidelity, err := resolveSessionRuntime(reg, harness,
+		agent.RuntimeClass, agent.DefaultFidelity, req.RuntimeClass, req.Fidelity, agent.SandboxConfig)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -163,6 +191,25 @@ func (a *API) createSession(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "create session: "+err.Error())
 		return
 	}
+	// P0 actor abstraction: 1 Session <-> 1 Actor. The actor is the durable
+	// execution identity that owns worker assignments and snapshots.
+	actor := contracts.Actor{
+		ID:            "act_" + store.NewID()[:16],
+		TenantID:      p.TenantID,
+		SessionID:     s.ID,
+		AgentID:       s.AgentID,
+		WorkspaceID:   workspaceID,
+		Status:        contracts.ActorSuspended,
+		Fidelity:      resolvedFidelity,
+		RuntimeClass:  resolvedRC,
+		RuntimeConfig: agent.SandboxConfig,
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	}
+	if err := a.Store.CreateActor(r.Context(), actor); err != nil {
+		writeErr(w, http.StatusInternalServerError, "create actor: "+err.Error())
+		return
+	}
 	if a.Directory != nil {
 		if err := a.Directory.UpsertSessionMember(r.Context(), contracts.SessionMember{
 			TenantID: p.TenantID, SessionID: s.ID, UserID: p.UserID, Role: "owner",
@@ -171,8 +218,14 @@ func (a *API) createSession(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	a.audit(r, p, "session.create", s.ID, map[string]any{"workspace_id": workspaceID, "agent_id": s.AgentID})
-	writeJSON(w, http.StatusCreated, contracts.CreateSessionResponse{SessionID: s.ID, Status: s.Status, WorkspaceID: s.WorkspaceID})
+	a.audit(r, p, "session.create", s.ID, map[string]any{
+		"workspace_id": workspaceID, "agent_id": s.AgentID, "actor_id": actor.ID,
+		"runtime_class": actor.RuntimeClass, "fidelity": actor.Fidelity,
+	})
+	writeJSON(w, http.StatusCreated, contracts.CreateSessionResponse{
+		SessionID: s.ID, Status: s.Status, WorkspaceID: s.WorkspaceID, ActorID: actor.ID,
+		RuntimeClass: actor.RuntimeClass, Fidelity: actor.Fidelity,
+	})
 }
 
 func (a *API) getSession(w http.ResponseWriter, r *http.Request) {
@@ -185,7 +238,14 @@ func (a *API) getSession(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "list messages: "+err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"session": s, "messages": messages, "role": role})
+	var actor *contracts.Actor
+	if act, err := a.Store.GetActorBySession(r.Context(), s.TenantID, s.ID); err == nil {
+		actor = &act
+	} else if !errors.Is(err, store.ErrNotFound) {
+		writeErr(w, http.StatusInternalServerError, "get actor: "+err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"session": s, "messages": messages, "role": role, "actor": actor})
 }
 
 func (a *API) submitTurn(w http.ResponseWriter, r *http.Request) {

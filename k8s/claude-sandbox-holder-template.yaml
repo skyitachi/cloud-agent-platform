@@ -1,0 +1,113 @@
+# Lightweight pre-warmed Holder Pod for fidelity=memory actors.
+#
+# The Holder container itself NEVER executes untrusted agent code: it only
+# runs `sleep` as UID 65534 with a read-only rootfs and all capabilities
+# dropped. ccs-runtime-agent launches/restores the gVisor sandbox inside this
+# Pod's network namespace and cgroup slice, sharing its headless Service,
+# NetworkPolicy, and /workspace + /agent-home emptyDir volumes.
+apiVersion: extensions.agents.x-k8s.io/v1beta1
+kind: SandboxTemplate
+metadata:
+  name: claude-sandbox-template-holder
+  namespace: default
+spec:
+  service: true
+  networkPolicyManagement: Managed
+  networkPolicy:
+    ingress:
+      - from:
+          - namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: agent-sandbox-system
+            podSelector:
+              matchLabels:
+                app: sandbox-router
+        ports:
+          - protocol: TCP
+            port: 8888
+      - from:
+          - podSelector:
+              matchLabels:
+                app: ccs-gateway
+        ports:
+          - protocol: TCP
+            port: 8888
+    egress:
+      - to:
+          - namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: kube-system
+            podSelector:
+              matchLabels:
+                k8s-app: kube-dns
+        ports:
+          - protocol: UDP
+            port: 53
+          - protocol: TCP
+            port: 53
+      - to:
+          - podSelector:
+              matchLabels:
+                app: ccs-gateway
+        ports:
+          - protocol: TCP
+            port: 18080
+          - protocol: TCP
+            port: 8080
+      - to:
+          - ipBlock:
+              cidr: 0.0.0.0/0
+              except: ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10"]
+          - ipBlock:
+              cidr: ::/0
+              except: ["fc00::/7", "fe80::/10"]
+  podTemplate:
+    spec:
+      # Holder Pods only need a node with gVisor installed (the sandbox runs
+      # via runsc from ccs-runtime-agent on that node).
+      nodeSelector:
+        sandbox.gvisor: "true"
+      dnsConfig:
+        options:
+          - name: ndots
+            value: "4"
+      automountServiceAccountToken: false
+      securityContext:
+        runAsUser: 65534
+        runAsGroup: 65534
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: holder
+          image: docker.io/rancher/mirrored-library-busybox:1.38.0
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/sh", "-c"]
+          args: ["trap 'exit 0' TERM INT; while true; do sleep 3600; done"]
+          ports:
+            - containerPort: 8888
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: workspace
+              mountPath: /workspace
+            - name: agent-home
+              mountPath: /agent-home
+          resources:
+            requests:
+              cpu: "50m"
+              memory: "32Mi"
+              ephemeral-storage: "64Mi"
+            limits:
+              memory: "4Gi"
+      volumes:
+        - name: workspace
+          emptyDir:
+            sizeLimit: 4Gi
+        - name: agent-home
+          emptyDir:
+            sizeLimit: 512Mi
+      restartPolicy: "OnFailure"

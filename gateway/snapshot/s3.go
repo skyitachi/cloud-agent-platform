@@ -155,10 +155,64 @@ func (s *S3) GetStream(ctx context.Context, uri string) (io.ReadCloser, error) {
 	return obj, nil
 }
 
+// deleteKeyFromURI accepts both legacy snapshot-prefix URIs (ccs/snapshots/...)
+// and sibling actor/golden snapshot URIs (ccs/actor-snapshots/...,
+// ccs/golden-snapshots/...) sharing the same S3 bucket/root.
+func (s *S3) deleteKeyFromURI(uri string) (string, error) {
+	if key, err := s.keyFromURI(uri); err == nil {
+		return key, nil
+	}
+	const scheme = "s3://"
+	if !strings.HasPrefix(uri, scheme) {
+		return "", fmt.Errorf("snapshot s3: unsupported uri %q", uri)
+	}
+	rest := strings.TrimPrefix(uri, scheme)
+	parts := strings.SplitN(rest, "/", 2)
+	if len(parts) != 2 || parts[0] != s.bucket {
+		return "", fmt.Errorf("snapshot s3: uri bucket mismatch")
+	}
+	key := strings.TrimPrefix(parts[1], "/")
+	clean := path.Clean(key)
+	if key == "" || clean != key || strings.Contains(key, "/../") || strings.HasPrefix(key, "../") || strings.HasPrefix(key, "/") {
+		return "", fmt.Errorf("snapshot s3: invalid uri key")
+	}
+	root := strings.TrimSuffix(s.prefix, "/snapshots")
+	root = strings.TrimSuffix(root, "/")
+	for _, sub := range []string{"actor-snapshots/", "golden-snapshots/"} {
+		allowed := sub
+		if root != "" {
+			allowed = root + "/" + sub
+		}
+		if strings.HasPrefix(key, allowed) {
+			return key, nil
+		}
+	}
+	return "", fmt.Errorf("snapshot s3: uri escapes prefix")
+}
+
 func (s *S3) Delete(ctx context.Context, uri string) error {
-	key, err := s.keyFromURI(uri)
+	key, err := s.deleteKeyFromURI(uri)
 	if err != nil {
 		return err
 	}
 	return s.client.RemoveObject(ctx, s.bucket, key, minio.RemoveObjectOptions{})
+}
+
+// DeletePrefix removes all S3 objects under the directory-style URI prefix.
+func (s *S3) DeletePrefix(ctx context.Context, prefixURI string) error {
+	base := strings.TrimRight(prefixURI, "/")
+	key, err := s.deleteKeyFromURI(base)
+	if err != nil {
+		return err
+	}
+	prefix := key + "/"
+	for obj := range s.client.ListObjects(ctx, s.bucket, minio.ListObjectsOptions{Prefix: prefix, Recursive: true}) {
+		if obj.Err != nil {
+			return obj.Err
+		}
+		if err := s.client.RemoveObject(ctx, s.bucket, obj.Key, minio.RemoveObjectOptions{}); err != nil {
+			return err
+		}
+	}
+	return nil
 }

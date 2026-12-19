@@ -1,0 +1,10 @@
+# Pre-warmed Kata Containers + QEMU sandboxes (opt-in per Agent).
+apiVersion: extensions.agents.x-k8s.io/v1beta1
+kind: SandboxWarmPool
+metadata:
+  name: claude-sandbox-pool-kata
+  namespace: default
+spec:
+  replicas: 1
+  sandboxTemplateRef:
+    name: claude-sandbox-template-kata

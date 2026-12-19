@@ -24,6 +24,12 @@ the P0 minimal set:
 - 0007_user_api_keys: personal API keys for Web/API login
 - 0008_skills: tenant-scoped skills and immutable skill versions
 - 0009_usage_audit: per-turn usage ledger and control-plane audit log
+- 0010_queue_indexes: queued-turn lookup indexes
+- 0011_actors: actors (1 session <-> 1 actor), workers (warm-pool Sandbox Pod
+  assignments), snapshots.actor_id/fidelity
+- 0012_substrate_runtime: agents runtime_class/default_fidelity/sandbox_config/golden_snapshot_id,
+  actors runtime_class/runtime_config/last_snapshot pointers, workers runtime identity,
+  actor_snapshots (multi-fidelity) and golden_snapshots
 
 Later migrations will add:
 

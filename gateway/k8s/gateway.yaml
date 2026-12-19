@@ -24,6 +24,10 @@ rules:
   - apiGroups: [""]
     resources: ["pods"]
     verbs: ["get", "list"]
+  # M2: resolve Node InternalIP for ccs-runtime-agent endpoint discovery.
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get", "list"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -38,6 +42,29 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
   name: ccs-gateway
+---
+# M2: Nodes are cluster-scoped, so node InternalIP discovery needs a ClusterRole.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: ccs-gateway-node-reader
+rules:
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: ccs-gateway-node-reader
+subjects:
+  - kind: ServiceAccount
+    name: ccs-gateway
+    namespace: default
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: ccs-gateway-node-reader
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -128,6 +155,13 @@ spec:
                 secretKeyRef:
                   name: ccs-gateway-auth
                   key: api-key
+            # M2: shared bearer token for ccs-runtime-agent (node agent API).
+            - name: CCS_RUNTIME_AGENT_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: ccs-runtime-agent
+                  key: token
+                  optional: true
             - name: CCS_TENANT_ID
               value: "tenant_dev"
             - name: CCS_USER_ID
@@ -167,8 +201,21 @@ spec:
             - "-addr=:8080"
             - "-namespace=default"
             - "-pool=claude-sandbox-pool"
+            - "-default-runtime-class=gvisor"
+            - "-default-fidelity=rootfs"
+            - "-allow-runc=false"
+            - "-worker-pools=/etc/ccs/worker-pools.yaml"
             - "-max-concurrent=2"
             - "-job-timeout=10m"
+            - "-actor-idle-ttl=2m"
+            - "-actor-reap-interval=15s"
+            - "-runtime-agent-port=9443"
+            - "-actor-checkpoint-timeout=30s"
+            - "-actor-restore-timeout=15s"
+            - "-actor-snapshot-keep=1"
+            - "-snapshot-stale-ttl=1h"
+            - "-snapshot-gc-interval=5m"
+            - "-snapshot-max-total-bytes=10737418240"
             - "-connectivity=in-cluster-service"
             - "-llm-addr=:18080"
             - "-llm-url=http://ccs-gateway.default.svc:18080"
@@ -176,6 +223,10 @@ spec:
             - "-snapshot-backend=s3"
             - "-s3-auto-create-bucket"
             - "-workspace-url=http://ccs-gateway.default.svc:8080"
+          volumeMounts:
+            - name: worker-pools
+              mountPath: /etc/ccs
+              readOnly: true
           ports:
             - containerPort: 8080
             - containerPort: 18080
@@ -192,6 +243,10 @@ spec:
               memory: "64Mi"
             limits:
               memory: "512Mi"
+      volumes:
+        - name: worker-pools
+          configMap:
+            name: ccs-worker-pools
 ---
 apiVersion: v1
 kind: Service

@@ -1,0 +1,33 @@
+# PoolRegistry configuration mounted into ccs-gateway via
+# -worker-pools=/etc/ccs/worker-pools.yaml. Includes native gVisor/Kata pools
+# and the shared M3 Holder WarmPool (runtime_class: "*") serving memory
+# fidelity for both gvisor and kata-qemu.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ccs-worker-pools
+  namespace: default
+data:
+  worker-pools.yaml: |
+    pools:
+      - name: claude-sandbox-pool-gvisor
+        template_name: claude-sandbox-template-gvisor
+        namespace: default
+        runtime_class: gvisor
+        harness_type: "*"
+        mode: native
+        supports_memory_snapshot: false
+      - name: claude-sandbox-pool-kata
+        template_name: claude-sandbox-template-kata
+        namespace: default
+        runtime_class: kata-qemu
+        harness_type: "*"
+        mode: native
+        supports_memory_snapshot: false
+      - name: claude-sandbox-pool-holder
+        template_name: claude-sandbox-template-holder
+        namespace: default
+        runtime_class: "*"
+        harness_type: "*"
+        mode: holder
+        supports_memory_snapshot: true
