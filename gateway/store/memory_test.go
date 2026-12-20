@@ -224,7 +224,7 @@ func TestMemoryActorsAndWorkers(t *testing.T) {
 
 	actor := contracts.Actor{
 		ID: "act_1", TenantID: "t1", SessionID: "s_1", AgentID: "a1", WorkspaceID: "ws_1",
-		Status: contracts.ActorSuspended, Fidelity: contracts.FidelityRootfs,
+		IsPrimary: true, Status: contracts.ActorSuspended, Fidelity: contracts.FidelityRootfs,
 		CreatedAt: now, UpdatedAt: now,
 	}
 	if err := m.CreateActor(ctx, actor); err != nil {
@@ -234,9 +234,9 @@ func TestMemoryActorsAndWorkers(t *testing.T) {
 		t.Fatalf("duplicate actor = %v, want ErrConflict", err)
 	}
 	if err := m.CreateActor(ctx, contracts.Actor{
-		ID: "act_2", TenantID: "t1", SessionID: "s_1", AgentID: "a1",
+		ID: "act_2", TenantID: "t1", SessionID: "s_1", AgentID: "a1", IsPrimary: true,
 	}); !errors.Is(err, ErrConflict) {
-		t.Fatalf("duplicate session actor = %v, want ErrConflict", err)
+		t.Fatalf("duplicate primary session actor = %v, want ErrConflict", err)
 	}
 	got, err := m.GetActorBySession(ctx, "t1", "s_1")
 	if err != nil || got.ID != "act_1" {

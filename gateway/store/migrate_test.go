@@ -22,7 +22,7 @@ func TestListMigrationsOrdered(t *testing.T) {
 		}
 		last = m.Version
 	}
-	for _, v := range append(baselineVersions, "0010_queue_indexes.sql") {
+	for _, v := range append(baselineVersions, "0010_queue_indexes.sql", "0011_actors.sql", "0012_substrate_runtime.sql", "0013_multi_actor.sql") {
 		if !seen[v] {
 			t.Fatalf("missing migration %s", v)
 		}

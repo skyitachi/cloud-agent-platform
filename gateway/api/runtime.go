@@ -2,12 +2,14 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
 
+	"gateway/auth"
 	"gateway/contracts"
 	"gateway/runtime"
 	"gateway/store"
@@ -187,6 +189,9 @@ type updateActorRequest struct {
 	RuntimeClass  *string                  `json:"runtime_class"`
 	Fidelity      *string                  `json:"fidelity"`
 	RuntimeConfig *contracts.SandboxConfig `json:"runtime_config"`
+	Name          *string                  `json:"name"`
+	Role          *string                  `json:"role"`
+	Metadata      *json.RawMessage         `json:"metadata"`
 }
 
 // updateSessionActor implements PATCH /v1/sessions/{id}/actor (M2): owner/admin
@@ -208,12 +213,20 @@ func (a *API) updateSessionActor(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "get actor: "+err.Error())
 		return
 	}
+	a.updateActorByID(w, r, p, actor, &sess)
+}
+
+// updateActorByID is the shared implementation for PATCH /v1/sessions/{id}/actor
+// and PATCH /v1/actors/{id}. sessPtr is non-nil when the actor is attached to a
+// session (used to resolve the agent harness).
+func (a *API) updateActorByID(w http.ResponseWriter, r *http.Request, p auth.Principal, actor contracts.Actor, sessPtr *contracts.Session) {
+	ctx := r.Context()
 	var req updateActorRequest
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
-	if _, err := a.Store.ActiveTurn(ctx, p.TenantID, sess.ID); err == nil {
+	if _, err := a.Store.ActiveTurnForActor(ctx, p.TenantID, actor.ID); err == nil {
 		writeErr(w, http.StatusConflict, "cannot update actor while a turn is active")
 		return
 	} else if !errors.Is(err, store.ErrNotFound) {
@@ -257,9 +270,15 @@ func (a *API) updateSessionActor(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	agentID := actor.AgentID
+	if sessPtr != nil && strings.TrimSpace(sessPtr.AgentID) != "" {
+		agentID = sessPtr.AgentID
+	}
 	harness := a.defaultHarness()
-	if ag, aerr := a.sessionAgent(ctx, p.TenantID, sess.AgentID); aerr == nil && strings.TrimSpace(ag.HarnessType) != "" {
-		harness = strings.TrimSpace(ag.HarnessType)
+	if strings.TrimSpace(agentID) != "" {
+		if ag, aerr := a.sessionAgent(ctx, p.TenantID, agentID); aerr == nil && strings.TrimSpace(ag.HarnessType) != "" {
+			harness = strings.TrimSpace(ag.HarnessType)
+		}
 	}
 	if _, err := reg.ResolveNative(newRC, harness); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -272,14 +291,29 @@ func (a *API) updateSessionActor(w http.ResponseWriter, r *http.Request) {
 	rcChanged := newRC != oldRC
 	fidChanged := newFid != oldFid
 	cfgChanged := runtime.SandboxConfigHash(newCfg) != runtime.SandboxConfigHash(actor.RuntimeConfig)
-	if !rcChanged && !fidChanged && !cfgChanged {
+	runtimeChanged := rcChanged || fidChanged || cfgChanged
+
+	newName, newRole := "", ""
+	if req.Name != nil {
+		newName = strings.TrimSpace(*req.Name)
+	}
+	if req.Role != nil {
+		newRole = strings.TrimSpace(*req.Role)
+	}
+	var metadata json.RawMessage
+	metadataProvided := req.Metadata != nil
+	if metadataProvided {
+		metadata = *req.Metadata
+	}
+	metaRequested := newName != "" || newRole != "" || metadataProvided
+	if !runtimeChanged && !metaRequested {
 		writeJSON(w, http.StatusOK, map[string]any{"actor": actor})
 		return
 	}
 	downgraded := fidChanged && (oldFid == contracts.FidelityMemory || fidelityRank(newFid) < fidelityRank(oldFid))
 	invalidate := rcChanged || downgraded || cfgChanged
 
-	if actor.Status == contracts.ActorRunning && actor.IdleSince != nil {
+	if runtimeChanged && actor.Status == contracts.ActorRunning && actor.IdleSince != nil {
 		type warmSuspender interface {
 			SuspendWarmIdleActor(ctx context.Context, tenantID, actorID string, allowCheckpoint bool) error
 		}
@@ -318,16 +352,28 @@ func (a *API) updateSessionActor(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var invalidatedID string
-	if invalidate {
-		invalidatedID = actor.LastSnapshotID
-	}
-	if err := a.Store.UpdateActorRuntime(ctx, p.TenantID, actor.ID, newRC, newFid, newCfg, invalidate); err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			writeErr(w, http.StatusNotFound, "actor not found")
+	if runtimeChanged {
+		if invalidate {
+			invalidatedID = actor.LastSnapshotID
+		}
+		if err := a.Store.UpdateActorRuntime(ctx, p.TenantID, actor.ID, newRC, newFid, newCfg, invalidate); err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				writeErr(w, http.StatusNotFound, "actor not found")
+				return
+			}
+			writeErr(w, http.StatusInternalServerError, "update actor runtime: "+err.Error())
 			return
 		}
-		writeErr(w, http.StatusInternalServerError, "update actor runtime: "+err.Error())
-		return
+	}
+	if metaRequested {
+		if err := a.Store.UpdateActorMetadata(ctx, p.TenantID, actor.ID, newName, newRole, metadata); err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				writeErr(w, http.StatusNotFound, "actor not found")
+				return
+			}
+			writeErr(w, http.StatusInternalServerError, "update actor metadata: "+err.Error())
+			return
+		}
 	}
 	updated, err := a.Store.GetActor(ctx, p.TenantID, actor.ID)
 	if err != nil {
@@ -338,9 +384,11 @@ func (a *API) updateSessionActor(w http.ResponseWriter, r *http.Request) {
 		"actor_id": actor.ID,
 		"before": map[string]any{
 			"runtime_class": oldRC, "fidelity": oldFid, "runtime_config": actor.RuntimeConfig,
+			"name": actor.Name, "role": actor.Role,
 		},
 		"after": map[string]any{
 			"runtime_class": newRC, "fidelity": newFid, "runtime_config": newCfg,
+			"name": updated.Name, "role": updated.Role,
 		},
 		"runtime_class":           newRC,
 		"fidelity":                newFid,

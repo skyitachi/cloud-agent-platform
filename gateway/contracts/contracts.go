@@ -20,6 +20,12 @@ const (
 	SessionArchived   SessionStatus = "archived"
 )
 
+// Session kinds.
+const (
+	SessionKindChat       = "chat"
+	SessionKindStandalone = "standalone"
+)
+
 // ActorStatus is the lifecycle state of an execution actor.
 type ActorStatus string
 
@@ -39,29 +45,39 @@ const (
 	FidelityMemory  = "memory"
 )
 
-// Actor is the durable execution identity of a session (1 Session <-> 1 Actor
-// in P0). It owns the worker assignment, lifecycle state machine, and the
-// per-session /agent-home checkpoint. The /workspace body lives in the shared
+// Actor is a durable execution identity. A session may own one primary actor
+// plus zero or more worker actors, and standalone (sessionless) actors have an
+// empty SessionID. Each actor owns its worker assignment, lifecycle state
+// machine, and /agent-home checkpoint. The /workspace body lives in the shared
 // workspace store and is re-synchronized on every resume (rootfs fidelity).
 type Actor struct {
-	ID                   string        `json:"actor_id"`
-	TenantID             string        `json:"tenant_id"`
-	SessionID            string        `json:"session_id"`
-	AgentID              string        `json:"agent_id"`
-	WorkspaceID          string        `json:"workspace_id,omitempty"`
-	Status               ActorStatus   `json:"status"`
-	Fidelity             string        `json:"fidelity"`
-	RuntimeClass         string        `json:"runtime_class"`
-	RuntimeConfig        SandboxConfig `json:"runtime_config,omitempty"`
-	LastSnapshotID       string        `json:"last_snapshot_id,omitempty"`
-	LastSnapshotFidelity string        `json:"last_snapshot_fidelity,omitempty"`
-	LastWorkspaceVersion int64         `json:"last_workspace_version,omitempty"`
-	WorkerID             string        `json:"worker_id,omitempty"`
-	FencingToken         int64         `json:"fencing_token,omitempty"`
-	IdleSince            *time.Time    `json:"idle_since,omitempty"`
-	SuspendedAt          *time.Time    `json:"suspended_at,omitempty"`
-	CreatedAt            time.Time     `json:"created_at"`
-	UpdatedAt            time.Time     `json:"updated_at"`
+	ID                   string          `json:"actor_id"`
+	TenantID             string          `json:"tenant_id"`
+	SessionID            string          `json:"session_id,omitempty"`
+	AgentID              string          `json:"agent_id"`
+	WorkspaceID          string          `json:"workspace_id,omitempty"`
+	Name                 string          `json:"name,omitempty"`
+	Role                 string          `json:"role,omitempty"`
+	IsPrimary            bool            `json:"is_primary,omitempty"`
+	ParentActorID        string          `json:"parent_actor_id,omitempty"`
+	Status               ActorStatus     `json:"status"`
+	Fidelity             string          `json:"fidelity"`
+	RuntimeClass         string          `json:"runtime_class"`
+	RuntimeConfig        SandboxConfig   `json:"runtime_config,omitempty"`
+	LastSnapshotID       string          `json:"last_snapshot_id,omitempty"`
+	LastSnapshotFidelity string          `json:"last_snapshot_fidelity,omitempty"`
+	LastWorkspaceVersion int64           `json:"last_workspace_version,omitempty"`
+	CheckpointSnapshotID string          `json:"checkpoint_snapshot_id,omitempty"`
+	CheckpointVersion    int64           `json:"checkpoint_version,omitempty"`
+	NativeID             string          `json:"native_id,omitempty"`
+	NativeHarness        string          `json:"native_harness,omitempty"`
+	Metadata             json.RawMessage `json:"metadata,omitempty"`
+	WorkerID             string          `json:"worker_id,omitempty"`
+	FencingToken         int64           `json:"fencing_token,omitempty"`
+	IdleSince            *time.Time      `json:"idle_since,omitempty"`
+	SuspendedAt          *time.Time      `json:"suspended_at,omitempty"`
+	CreatedAt            time.Time       `json:"created_at"`
+	UpdatedAt            time.Time       `json:"updated_at"`
 }
 
 // Turn status. A turn only ever moves forward.
@@ -103,6 +119,7 @@ type Session struct {
 	AgentID      string        `json:"agent_id"`
 	OwnerID      string        `json:"owner_id"`
 	Status       SessionStatus `json:"status"`
+	Kind         string        `json:"kind,omitempty"` // "" or "chat" (normal), "standalone" (backing session for standalone actor runs)
 	Title        string        `json:"title,omitempty"`
 	WorkspaceRef string        `json:"workspace_ref,omitempty"`
 	WorkspaceID  string        `json:"workspace_id,omitempty"`
@@ -117,11 +134,14 @@ type Turn struct {
 	SessionID string `json:"session_id"`
 	// ActorID is the principal (user) that submitted the turn. Execution
 	// actors are the durable agents in the actors table.
-	ActorID     string     `json:"actor_id"`
-	Status      TurnStatus `json:"status"`
-	ClientMsgID string     `json:"client_msg_id,omitempty"`
-	CreatedAt   time.Time  `json:"created_at"`
-	FinishedAt  *time.Time `json:"finished_at,omitempty"`
+	ActorID          string     `json:"actor_id"`
+	ExecutionActorID string     `json:"execution_actor_id,omitempty"`
+	ParentTurnID     string     `json:"parent_turn_id,omitempty"`
+	OrchestrationID  string     `json:"orchestration_id,omitempty"`
+	Status           TurnStatus `json:"status"`
+	ClientMsgID      string     `json:"client_msg_id,omitempty"`
+	CreatedAt        time.Time  `json:"created_at"`
+	FinishedAt       *time.Time `json:"finished_at,omitempty"`
 }
 
 // Part is one piece of a canonical message.
@@ -140,13 +160,14 @@ type Part struct {
 
 // Message is a canonical, harness-agnostic message.
 type Message struct {
-	ID        string    `json:"message_id"`
-	TenantID  string    `json:"tenant_id,omitempty"`
-	SessionID string    `json:"session_id"`
-	TurnID    string    `json:"turn_id,omitempty"`
-	Role      Role      `json:"role"`
-	Parts     []Part    `json:"parts"`
-	CreatedAt time.Time `json:"created_at"`
+	ID               string    `json:"message_id"`
+	TenantID         string    `json:"tenant_id,omitempty"`
+	SessionID        string    `json:"session_id"`
+	TurnID           string    `json:"turn_id,omitempty"`
+	ExecutionActorID string    `json:"execution_actor_id,omitempty"`
+	Role             Role      `json:"role"`
+	Parts            []Part    `json:"parts"`
+	CreatedAt        time.Time `json:"created_at"`
 }
 
 // Event is one canonical event in a session's stream.
@@ -185,6 +206,13 @@ const (
 	EventActorCheckpointFailed = "actor.checkpoint_failed"
 	EventActorRestoreFallback  = "actor.restore_fallback"
 	EventActorGoldenBaked      = "actor.golden_baked"
+	EventActorForked           = "actor.forked"
+	EventActorDeleted          = "actor.deleted"
+
+	// Multi-actor orchestration lifecycle events.
+	EventOrchestrationStarted  = "orchestration.started"
+	EventOrchestrationDone     = "orchestration.completed"
+	EventOrchestrationCanceled = "orchestration.canceled"
 )
 
 // SkillSpec is the platform's standard skill package as seen by a runtime.
@@ -280,9 +308,11 @@ type CreateSessionResponse struct {
 type SubmitTurnRequest struct {
 	ClientMsgID string  `json:"client_msg_id"`
 	Message     Message `json:"message"`
+	ActorID     string  `json:"actor_id,omitempty"` // optional target execution actor ID; empty = session's primary actor
 }
 
 type SubmitTurnResponse struct {
-	TurnID string     `json:"turn_id"`
-	Status TurnStatus `json:"status"`
+	TurnID  string     `json:"turn_id"`
+	Status  TurnStatus `json:"status"`
+	ActorID string     `json:"actor_id,omitempty"` // resolved execution actor ID
 }
