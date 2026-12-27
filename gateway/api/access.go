@@ -85,6 +85,29 @@ func (a *API) sessionAccess(w http.ResponseWriter, r *http.Request, sessionID st
 	return p, s, role, true
 }
 
+// checkSessionAccess is the non-writing variant of sessionAccessByID used by
+// internal helpers that return errors to their callers.
+func (a *API) checkSessionAccess(r *http.Request, p auth.Principal, sessionID string, level accessLevel) (contracts.Session, string, error) {
+	if level >= accessWrite && !canWrite(p.Role) {
+		return contracts.Session{}, "", newAPIError(http.StatusForbidden, "read-only role")
+	}
+	s, err := a.Store.GetSession(r.Context(), p.TenantID, sessionID)
+	if errors.Is(err, store.ErrNotFound) {
+		return contracts.Session{}, "", newAPIError(http.StatusNotFound, "session not found")
+	}
+	if err != nil {
+		return contracts.Session{}, "", newAPIError(http.StatusInternalServerError, "get session: "+err.Error())
+	}
+	role := a.sessionRoleForPrincipal(r, p, s)
+	if role == "" {
+		return contracts.Session{}, "", newAPIError(http.StatusForbidden, "no access to this session")
+	}
+	if !roleAllows(role, level) {
+		return contracts.Session{}, "", newAPIError(http.StatusForbidden, "insufficient session role")
+	}
+	return s, role, nil
+}
+
 // canManageWorkspace reports whether the caller may rename/delete a workspace.
 func (a *API) canManageWorkspace(p auth.Principal, ws contracts.Workspace) bool {
 	return canManage(p.Role) || ws.OwnerID == p.UserID

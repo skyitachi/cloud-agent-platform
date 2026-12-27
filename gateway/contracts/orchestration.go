@@ -89,7 +89,7 @@ type ForkActorRequest struct {
 type OrchestrationTaskSpec struct {
 	Name          string  `json:"name,omitempty"`
 	Role          string  `json:"role,omitempty"`
-	ActorID       string  `json:"actor_id,omitempty"`        // reuse existing actor
+	ActorID       string  `json:"actor_id,omitempty"` // reuse existing actor
 	AgentID       string  `json:"agent_id,omitempty"`
 	SourceActorID string  `json:"source_actor_id,omitempty"` // fork from existing actor
 	WorkspaceID   string  `json:"workspace_id,omitempty"`
@@ -110,4 +110,30 @@ type CreateOrchestrationRequest struct {
 	Tasks          []OrchestrationTaskSpec `json:"tasks"`
 	Wait           bool                    `json:"wait,omitempty"`
 	TimeoutSeconds int                     `json:"timeout_seconds,omitempty"`
+}
+
+// Auto-turn modes returned by POST /v1/sessions/{id}/auto-turns.
+const (
+	AutoTurnModeSingle        = "single"
+	AutoTurnModeOrchestration = "orchestration"
+)
+
+// AutoTurnRequest lets the control plane decide whether to run one normal
+// turn or fan out to multiple actors based on the message content.
+type AutoTurnRequest struct {
+	ClientMsgID string  `json:"client_msg_id"`
+	Message     Message `json:"message"`
+}
+
+// AutoTurnResponse is returned by the auto-turn endpoint. Single-turn
+// responses carry the usual turn fields; orchestration responses carry the
+// created orchestration and its tasks.
+type AutoTurnResponse struct {
+	Mode          string              `json:"mode"`
+	Reason        string              `json:"reason,omitempty"`
+	TurnID        string              `json:"turn_id,omitempty"`
+	ActorID       string              `json:"actor_id,omitempty"`
+	Status        TurnStatus          `json:"status,omitempty"`
+	Seq           int64               `json:"seq,omitempty"`
+	Orchestration *ActorOrchestration `json:"orchestration,omitempty"`
 }

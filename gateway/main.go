@@ -37,6 +37,7 @@ import (
 	"gateway/llmproxy"
 	"gateway/maintenance"
 	"gateway/metrics"
+	"gateway/planner"
 	rt "gateway/runtime"
 	sandboxmanager "gateway/sandbox"
 	"gateway/snapshot"
@@ -99,6 +100,9 @@ func main() {
 	workspaceGCMinAge := flag.Duration("workspace-gc-min-age", time.Hour, "minimum blob age before GC sweeps it")
 	workspaceRetention := flag.Duration("workspace-retention", 7*24*time.Hour, "soft-deleted workspace retention before automatic purge; 0 disables")
 	model := flag.String("model", strings.TrimSpace(os.Getenv("ANTHROPIC_DEFAULT_SONNET_MODEL")), "model sent to the runtime; empty uses the harness default")
+	autoOrchestrate := flag.Bool("auto-orchestrate", true, "let the planner decide when a session message fans out to multiple actors")
+	autoOrchestrateModel := flag.String("auto-orchestrate-model", "", "model used by the auto-orchestrate planner; empty uses -model")
+	autoOrchestrateTimeout := flag.Duration("auto-orchestrate-timeout", 20*time.Second, "hard timeout for the auto-orchestrate planner call")
 	actorIdleTTL := flag.Duration("actor-idle-ttl", 2*time.Minute, "keep a running actor's worker warm for this long after a turn before suspending (0 suspends immediately)")
 	actorReapInterval := flag.Duration("actor-reap-interval", 15*time.Second, "how often the leader reaps idle actors and expired workers")
 	defaultRuntimeClass := flag.String("default-runtime-class", "gvisor", "default sandbox runtime class (gvisor|kata-qemu|runc)")
@@ -183,6 +187,21 @@ func main() {
 	if upstreamToken == "" {
 		upstreamToken = strings.TrimSpace(os.Getenv("ANTHROPIC_AUTH_TOKEN"))
 		authMode = "bearer"
+	}
+	var autoPlanner planner.Planner
+	if *autoOrchestrate && upstreamToken != "" && !strings.EqualFold(strings.TrimSpace(cfg.harness), "mock") {
+		pm := strings.TrimSpace(*autoOrchestrateModel)
+		if pm == "" {
+			pm = strings.TrimSpace(*model)
+		}
+		autoPlanner = planner.NewLLMPlanner(planner.LLMConfig{
+			Upstream: upstream,
+			Token:    upstreamToken,
+			AuthMode: authMode,
+			Model:    pm,
+			Timeout:  *autoOrchestrateTimeout,
+		})
+		log.Printf("auto-orchestrate planner enabled (model=%q)", pm)
 	}
 
 	// The SDK only manages sandbox lifecycle here; the data path is our own
@@ -470,6 +489,8 @@ func main() {
 		sapi.DefaultFidelity = pools.DefaultFidelity()
 		sapi.AllowRunc = pools.AllowRunc()
 		sapi.Harness = cfg.harness
+		sapi.AutoPlanner = autoPlanner
+		sapi.AutoPlannerTimeout = *autoOrchestrateTimeout
 		sessionHandler = auth.Middleware(authenticator)(sapi.TenantMiddleware(sapi.Handler()))
 		// The legacy /v1/jobs routes above are more specific and still win.
 		mux.Handle("/v1/", sessionHandler)
