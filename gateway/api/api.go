@@ -15,6 +15,7 @@ import (
 	"gateway/broker"
 	"gateway/contracts"
 	"gateway/directory"
+	"gateway/planner"
 	"gateway/runtime"
 	"gateway/snapshot"
 	"gateway/store"
@@ -42,6 +43,8 @@ type API struct {
 	DefaultFidelity     string
 	AllowRunc           bool
 	Harness             string
+	AutoPlanner         planner.Planner
+	AutoPlannerTimeout  time.Duration
 }
 
 func New(s store.Store, b broker.Broker) *API {
@@ -113,6 +116,7 @@ func (a *API) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/sessions/{id}/actors", a.createSessionActor)
 	mux.HandleFunc("POST /v1/sessions/{id}/orchestrations", a.createSessionOrchestration)
 	mux.HandleFunc("POST /v1/sessions/{id}/turns", a.submitTurn)
+	mux.HandleFunc("POST /v1/sessions/{id}/auto-turns", a.autoTurn)
 	mux.HandleFunc("GET /v1/sessions/{id}/events", a.events)
 	mux.HandleFunc("POST /v1/sessions/{id}/interrupt", a.interrupt)
 	mux.HandleFunc("POST /v1/sessions/{id}/fork", a.forkSession)
@@ -276,66 +280,79 @@ func (a *API) getSession(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+type submitTurnResult struct {
+	TurnID  string
+	ActorID string
+	Status  contracts.TurnStatus
+	Seq     int64
+}
+
 func (a *API) submitTurn(w http.ResponseWriter, r *http.Request) {
 	p, sess, _, ok := a.sessionAccess(w, r, r.PathValue("id"), accessWrite)
 	if !ok {
 		return
 	}
-	if sess.Status == contracts.SessionArchived {
-		writeErr(w, http.StatusConflict, "session is archived")
-		return
-	}
-	id := sess.ID
-
 	var req contracts.SubmitTurnRequest
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
-	if len(req.Message.Parts) == 0 {
-		writeErr(w, http.StatusBadRequest, "message.parts is required")
+	res, err := a.submitTurnCore(r, p, sess, req)
+	if err != nil {
+		writeAPIError(w, err)
 		return
+	}
+	resp := map[string]any{
+		"turn_id": res.TurnID, "status": res.Status, "seq": res.Seq,
+	}
+	if res.ActorID != "" {
+		resp["actor_id"] = res.ActorID
+	}
+	writeJSON(w, http.StatusAccepted, resp)
+}
+
+func (a *API) submitTurnCore(r *http.Request, p auth.Principal, sess contracts.Session, req contracts.SubmitTurnRequest) (submitTurnResult, error) {
+	if sess.Status == contracts.SessionArchived {
+		return submitTurnResult{}, newAPIError(http.StatusConflict, "session is archived")
+	}
+	id := sess.ID
+	ctx := r.Context()
+
+	if len(req.Message.Parts) == 0 {
+		return submitTurnResult{}, newAPIError(http.StatusBadRequest, "message.parts is required")
 	}
 	var targetActorID string
 	if requested := strings.TrimSpace(req.ActorID); requested != "" {
-		act, err := a.Store.GetActor(r.Context(), p.TenantID, requested)
+		act, err := a.Store.GetActor(ctx, p.TenantID, requested)
 		if errors.Is(err, store.ErrNotFound) {
-			writeErr(w, http.StatusNotFound, "actor not found")
-			return
+			return submitTurnResult{}, newAPIError(http.StatusNotFound, "actor not found")
 		}
 		if err != nil {
-			writeErr(w, http.StatusInternalServerError, "get actor: "+err.Error())
-			return
+			return submitTurnResult{}, newAPIError(http.StatusInternalServerError, "get actor: "+err.Error())
 		}
 		if act.SessionID != sess.ID {
-			writeErr(w, http.StatusBadRequest, "actor does not belong to session")
-			return
+			return submitTurnResult{}, newAPIError(http.StatusBadRequest, "actor does not belong to session")
 		}
 		targetActorID = act.ID
 	} else {
-		act, err := a.Store.GetActorBySession(r.Context(), p.TenantID, sess.ID)
+		act, err := a.Store.GetActorBySession(ctx, p.TenantID, sess.ID)
 		if err == nil {
 			targetActorID = act.ID
 		} else if !errors.Is(err, store.ErrNotFound) {
-			writeErr(w, http.StatusInternalServerError, "get actor: "+err.Error())
-			return
+			return submitTurnResult{}, newAPIError(http.StatusInternalServerError, "get actor: "+err.Error())
 		}
 	}
 	if targetActorID != "" {
-		if _, err := a.Store.ActiveTurnForActor(r.Context(), p.TenantID, targetActorID); err == nil {
-			writeErr(w, http.StatusConflict, "a turn is already active for this actor")
-			return
+		if _, err := a.Store.ActiveTurnForActor(ctx, p.TenantID, targetActorID); err == nil {
+			return submitTurnResult{}, newAPIError(http.StatusConflict, "a turn is already active for this actor")
 		} else if !errors.Is(err, store.ErrNotFound) {
-			writeErr(w, http.StatusInternalServerError, "active turn: "+err.Error())
-			return
+			return submitTurnResult{}, newAPIError(http.StatusInternalServerError, "active turn: "+err.Error())
 		}
 	} else {
-		if _, err := a.Store.ActiveTurn(r.Context(), p.TenantID, id); err == nil {
-			writeErr(w, http.StatusConflict, "a turn is already active")
-			return
+		if _, err := a.Store.ActiveTurn(ctx, p.TenantID, id); err == nil {
+			return submitTurnResult{}, newAPIError(http.StatusConflict, "a turn is already active")
 		} else if !errors.Is(err, store.ErrNotFound) {
-			writeErr(w, http.StatusInternalServerError, "active turn: "+err.Error())
-			return
+			return submitTurnResult{}, newAPIError(http.StatusInternalServerError, "active turn: "+err.Error())
 		}
 	}
 
@@ -363,33 +380,28 @@ func (a *API) submitTurn(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var err error
-	ev, err = a.Store.SubmitTurn(r.Context(), turn, msg, ev)
+	ev, err = a.Store.SubmitTurn(ctx, turn, msg, ev)
 	switch {
 	case errors.Is(err, store.ErrConflict):
-		writeErr(w, http.StatusConflict, "duplicate client_msg_id")
-		return
+		return submitTurnResult{}, newAPIError(http.StatusConflict, "duplicate client_msg_id")
 	case errors.Is(err, store.ErrNotFound):
-		writeErr(w, http.StatusNotFound, "session not found")
-		return
+		return submitTurnResult{}, newAPIError(http.StatusNotFound, "session not found")
 	case err != nil:
-		writeErr(w, http.StatusInternalServerError, "submit turn: "+err.Error())
-		return
+		return submitTurnResult{}, newAPIError(http.StatusInternalServerError, "submit turn: "+err.Error())
 	}
 	// The event is already durable; a broker publish failure is recoverable by
 	// replaying from PostgreSQL, so it does not fail the request.
-	_ = a.Broker.Publish(r.Context(), id, ev)
+	if a.Broker != nil {
+		_ = a.Broker.Publish(ctx, id, ev)
+	}
 	if a.Dispatcher != nil {
 		a.Dispatcher.Dispatch(p.TenantID, id, turnID)
 	}
 
 	a.audit(r, p, "turn.submit", id, map[string]any{"turn_id": turnID, "execution_actor_id": targetActorID})
-	resp := map[string]any{
-		"turn_id": turnID, "status": contracts.TurnQueued, "seq": ev.Seq,
-	}
-	if targetActorID != "" {
-		resp["actor_id"] = targetActorID
-	}
-	writeJSON(w, http.StatusAccepted, resp)
+	return submitTurnResult{
+		TurnID: turnID, ActorID: targetActorID, Status: contracts.TurnQueued, Seq: ev.Seq,
+	}, nil
 }
 
 func (a *API) events(w http.ResponseWriter, r *http.Request) {

@@ -29,6 +29,13 @@ const state = {
   composing: false,
   pinnedToBottom: true,
   currentTurnId: null,
+  orchestration: null,
+  orchestrationCard: null,
+  orchestrationReason: "",
+  currentOrchestrationId: null,
+  orchTimer: null,
+  actorNames: new Map(),
+  hasMultipleActors: false,
   assistantText: "",
   assistantReasoning: "",
   sawText: false,
@@ -141,7 +148,9 @@ function updateSendButton() {
 function updateComposerState() {
   const readOnly = isReadOnlyUser();
   inputEl.disabled = readOnly;
-  inputEl.placeholder = readOnly ? "只读成员无法发言" : "给 Agent 发消息…";
+  inputEl.placeholder = readOnly
+    ? "只读成员无法发言"
+    : "给 Agent 发消息，或输入 /parallel 多行并行任务…";
   updateSendButton();
 }
 
@@ -363,7 +372,7 @@ function hideEmpty() {
 }
 
 function clearMessages() {
-  for (const node of messagesEl.querySelectorAll(".msg, .system")) node.remove();
+  for (const node of messagesEl.querySelectorAll(".msg, .system, .orch-card")) node.remove();
   state.pinnedToBottom = true;
   showEmpty();
 }
@@ -388,7 +397,7 @@ function addSystem(text, kind = "") {
   scrollToBottom();
 }
 
-function addMessage(role, text, markdown = false) {
+function addMessage(role, text, markdown = false, actorLabel = "") {
   hideEmpty();
   const row = document.createElement("div");
   row.className = "msg " + role;
@@ -399,6 +408,12 @@ function addMessage(role, text, markdown = false) {
     : "✦";
   const bubble = document.createElement("div");
   bubble.className = "bubble " + role;
+  if (actorLabel) {
+    const label = document.createElement("div");
+    label.className = "msg-actor";
+    label.textContent = actorLabel;
+    bubble.appendChild(label);
+  }
   const content = document.createElement("div");
   content.className = "text";
   if (markdown && role === "assistant") content.innerHTML = renderMarkdown(text);
@@ -508,8 +523,20 @@ function finishTurn(errorText) {
   setTimeout(() => loadSessions().catch(() => {}), 250);
 }
 
+function resetOrchestration() {
+  if (state.orchTimer) {
+    clearTimeout(state.orchTimer);
+    state.orchTimer = null;
+  }
+  state.currentOrchestrationId = null;
+  state.orchestration = null;
+  state.orchestrationReason = "";
+  state.orchestrationCard = null;
+}
+
 function resetStreamingState() {
   closeSource();
+  resetOrchestration();
   state.busy = false;
   state.currentTurnId = null;
   resetTurn();
@@ -517,6 +544,18 @@ function resetStreamingState() {
 }
 
 async function interruptTurn() {
+  if (state.currentOrchestrationId) {
+    try {
+      await api(
+        "/api/v1/orchestrations/" + encodeURIComponent(state.currentOrchestrationId) + "/cancel",
+        { method: "POST", body: "{}" },
+      );
+      setStatus("正在停止…", "busy");
+    } catch (err) {
+      toast("停止失败：" + err.message);
+    }
+    return;
+  }
   if (!state.sessionId || !state.currentTurnId) return;
   try {
     await api(
@@ -527,6 +566,145 @@ async function interruptTurn() {
   } catch (err) {
     toast("停止失败：" + err.message);
   }
+}
+
+const ORCH_TERMINAL = new Set(["completed", "partial_failed", "failed", "canceled"]);
+
+function orchestrationStatusLabel(status) {
+  return {
+    queued: "排队中",
+    running: "执行中",
+    done: "已完成",
+    completed: "全部完成",
+    failed: "失败",
+    partial_failed: "部分失败",
+    canceled: "已取消",
+  }[status] || status || "";
+}
+
+function renderOrchestrationCard(orch, reason) {
+  hideEmpty();
+  let card = state.orchestrationCard;
+  if (!card || !card.isConnected) {
+    card = document.createElement("div");
+    card.className = "orch-card";
+    messagesEl.appendChild(card);
+    state.orchestrationCard = card;
+  }
+  card.replaceChildren();
+
+  const head = document.createElement("div");
+  head.className = "orch-head";
+  const title = document.createElement("div");
+  title.className = "orch-title";
+  title.textContent = orch.title || "多 Agent 并行任务";
+  const badge = document.createElement("span");
+  badge.className = "orch-badge " + (orch.status || "");
+  badge.textContent = orchestrationStatusLabel(orch.status);
+  const headLeft = document.createElement("div");
+  headLeft.className = "orch-head-left";
+  headLeft.append(title, badge);
+  head.appendChild(headLeft);
+  if (reason) {
+    const why = document.createElement("div");
+    why.className = "orch-reason";
+    why.textContent = reason;
+    head.appendChild(why);
+  }
+  card.appendChild(head);
+
+  const tasksEl = document.createElement("div");
+  tasksEl.className = "orch-tasks";
+  for (const task of orch.tasks || []) {
+    const item = document.createElement("div");
+    item.className = "orch-task " + (task.status || "");
+    const row = document.createElement("div");
+    row.className = "orch-task-head";
+    const name = document.createElement("span");
+    name.className = "orch-task-name";
+    name.textContent = task.name || task.role || "task";
+    const meta = document.createElement("span");
+    meta.className = "orch-task-meta";
+    const role = task.role ? task.role + " · " : "";
+    const actor = task.actor_id ? task.actor_id.slice(0, 12) : "";
+    meta.textContent = role + actor;
+    const st = document.createElement("span");
+    st.className = "orch-task-status " + (task.status || "");
+    st.textContent = orchestrationStatusLabel(task.status);
+    row.append(name, meta, st);
+    item.appendChild(row);
+    if (task.output) {
+      const out = document.createElement("div");
+      out.className = "orch-task-output";
+      out.innerHTML = renderMarkdown(task.output);
+      item.appendChild(out);
+    } else if (task.error) {
+      const err = document.createElement("div");
+      err.className = "orch-task-error";
+      err.textContent = task.error;
+      item.appendChild(err);
+    }
+    tasksEl.appendChild(item);
+  }
+  card.appendChild(tasksEl);
+  scrollToBottom();
+}
+
+function finishOrchestration(orch) {
+  if (state.orchTimer) {
+    clearTimeout(state.orchTimer);
+    state.orchTimer = null;
+  }
+  state.currentOrchestrationId = null;
+  state.orchestration = null;
+  state.busy = false;
+  state.currentTurnId = null;
+  updateComposerState();
+  if (orch.status === "completed") {
+    setStatus("就绪", "ok");
+  } else if (orch.status === "canceled") {
+    setStatus("已取消", "error");
+  } else {
+    setStatus("并行任务结束（" + orchestrationStatusLabel(orch.status) + "）", "error");
+  }
+  if (!inputEl.disabled) inputEl.focus();
+  setTimeout(() => loadSessions().catch(() => {}), 250);
+}
+
+async function pollOrchestration() {
+  const id = state.currentOrchestrationId;
+  if (!id) return;
+  try {
+    const data = await api("/api/v1/orchestrations/" + encodeURIComponent(id));
+    if (state.currentOrchestrationId !== id) return;
+    const orch = data.orchestration || {};
+    state.orchestration = orch;
+    renderOrchestrationCard(orch, state.orchestrationReason);
+    if (ORCH_TERMINAL.has(orch.status)) {
+      finishOrchestration(orch);
+      return;
+    }
+  } catch (err) {
+    if (state.currentOrchestrationId === id) {
+      setStatus("并行任务刷新失败，重试中…", "error");
+    }
+  }
+  if (state.currentOrchestrationId === id) {
+    state.orchTimer = setTimeout(pollOrchestration, 600);
+  }
+}
+
+function beginOrchestration(orch, reason) {
+  resetOrchestration();
+  state.currentOrchestrationId = orch.orchestration_id;
+  state.orchestration = orch;
+  state.orchestrationReason = reason || "";
+  state.busy = true;
+  state.currentTurnId = null;
+  setStatus("多 Agent 执行中…", "busy");
+  updateComposerState();
+  renderOrchestrationCard(orch, reason || "");
+  pollOrchestration();
 }
 
 function handleEvent(kind, ev) {
@@ -661,7 +839,7 @@ async function send() {
       markActiveSession();
     }
     const data = await api(
-      "/api/v1/sessions/" + encodeURIComponent(state.sessionId) + "/turns",
+      "/api/v1/sessions/" + encodeURIComponent(state.sessionId) + "/auto-turns",
       {
         method: "POST",
         body: JSON.stringify({
@@ -670,6 +848,12 @@ async function send() {
         }),
       },
     );
+    if (data.orchestration || data.mode === "orchestration") {
+      if (data.orchestration) {
+        beginOrchestration(data.orchestration, data.reason || "");
+        return;
+      }
+    }
     state.currentTurnId = data.turn_id;
     subscribe();
   } catch (err) {
@@ -728,6 +912,13 @@ async function selectSession(id, opts = {}) {
     sessionSubEl.textContent =
       agentName(session.agent_id) + " · " + workspaceName(session.workspace_id) + " · " + tenantName() +
       (state.sessionRole === "viewer" ? " · 只读" : "");
+    const actors = data.actors || [];
+    const actorMap = new Map();
+    for (const a of actors) {
+      actorMap.set(a.actor_id, a.name || a.role || a.actor_id);
+    }
+    state.actorNames = actorMap;
+    state.hasMultipleActors = actors.length > 1;
     clearMessages();
     const messages = data.messages || [];
     for (const m of messages) {
@@ -736,7 +927,12 @@ async function selectSession(id, opts = {}) {
         .map((p) => p.text || "")
         .join("");
       if (!text) continue;
-      addMessage(m.role === "assistant" ? "assistant" : "user", text, m.role === "assistant");
+      let label = "";
+      if (state.hasMultipleActors && m.execution_actor_id) {
+        label = actorMap.get(m.execution_actor_id) ||
+          m.execution_actor_id.slice(0, 12);
+      }
+      addMessage(m.role === "assistant" ? "assistant" : "user", text, m.role === "assistant", label);
     }
     if (messages.length === 0) showEmpty();
     markActiveSession();
@@ -1853,7 +2049,7 @@ function bind() {
 async function init() {
   bind();
   if (globalThis.matchMedia && matchMedia("(pointer: coarse)").matches) {
-    $("composer-hint").textContent = "Enter 换行 · 点击按钮发送";
+    $("composer-hint").textContent = "Enter 换行 · 点击按钮发送 · /parallel 每行一个任务";
   }
   updateSendButton();
   autosize();

@@ -675,6 +675,64 @@ session-scoped, and audits `orchestration.cancel`.
 }
 ```
 
+### 4.4 Auto turns: explicit commands + planner-based routing
+
+`POST /v1/sessions/{id}/auto-turns` is the Web UI entry point. Request body is
+the same message shape as turn submission:
+
+```json
+{
+  "client_msg_id": "cm_1",
+  "message": {"role": "user", "parts": [{"type": "text", "text": "..."}]}
+}
+```
+
+The control plane resolves execution in this order:
+
+1. **Explicit command** (`/parallel` or `/orchestrate`, case-insensitive):
+   deterministic orchestration with no planner call. Remaining text is split
+   into tasks by non-empty lines, or by `;` / `；` / `|` when it is a single
+   line. At least 2 and at most 20 tasks are accepted; each task forks its own
+   workspace by default.
+2. **Planner** (when `-auto-orchestrate` is enabled and an upstream LLM
+   credential is configured): the message is sent to an Anthropic-compatible
+   `/v1/messages` planner (`-auto-orchestrate-model`, default `-model`) that
+   returns strict JSON deciding `orchestrate` true/false and, if true, 2–20
+   tasks with `name`, `role`, `prompt`, `fork_workspace`. Planner errors,
+   timeouts (`-auto-orchestrate-timeout`, default 20s), or unusable plans
+   gracefully fall back to a single turn.
+3. Otherwise, the message is submitted as a normal turn to the session's
+   primary actor.
+
+Responses are `202 Accepted` with either:
+
+```json
+{"mode":"single","reason":"...","turn_id":"turn_...","actor_id":"act_...","status":"queued","seq":7}
+```
+
+or:
+
+```json
+{
+  "mode": "orchestration",
+  "reason": "...",
+  "orchestration": {
+    "orchestration_id": "orch_...",
+    "title": "...",
+    "status": "running",
+    "tasks": [{"task_id":"otask_...","name":"scanner","role":"researcher","actor_id":"act_...","turn_id":"turn_...","status":"queued"}]
+  }
+}
+```
+
+Orchestration creation follows the same per-actor concurrency, workspace and
+auth rules as `POST /v1/sessions/{id}/orchestrations`; auto-created actors set
+`parent_actor_id` to the session's primary actor and metadata records
+`source=auto_planner|explicit_command`. The Web UI polls
+`GET /v1/orchestrations/{id}` to render each actor's state and output, and
+`POST /v1/orchestrations/{id}/cancel` backs the stop button. Reloading the
+session shows all task messages with actor labels.
+
 ## 5. Storage and Deployment Notes
 
 - Migration `gateway/store/migrations/0013_multi_actor.sql` drops the

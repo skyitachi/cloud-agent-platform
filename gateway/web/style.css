@@ -1390,3 +1390,156 @@ button {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
+
+/* ---------------- multi-actor orchestration ---------------- */
+
+.msg-actor {
+  display: inline-block;
+  margin-bottom: 4px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.orch-card {
+  margin: 0 0 20px 41px;
+  max-width: 760px;
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  background: var(--surface);
+  box-shadow: var(--shadow-soft);
+  animation: fadeUp 0.25s ease both;
+}
+
+.orch-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin-bottom: 12px;
+}
+
+.orch-head-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.orch-title {
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.orch-badge {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.orch-badge.running,
+.orch-badge.queued {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.orch-badge.completed {
+  background: color-mix(in srgb, var(--ok) 16%, transparent);
+  color: var(--ok);
+}
+
+.orch-badge.failed,
+.orch-badge.partial_failed,
+.orch-badge.canceled {
+  background: color-mix(in srgb, var(--error) 14%, transparent);
+  color: var(--error);
+}
+
+.orch-reason {
+  width: 100%;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.orch-tasks {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.orch-task {
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface-2);
+}
+
+.orch-task.running {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+}
+
+.orch-task.done {
+  border-color: color-mix(in srgb, var(--ok) 35%, var(--border));
+}
+
+.orch-task.failed,
+.orch-task.canceled {
+  border-color: color-mix(in srgb, var(--error) 35%, var(--border));
+}
+
+.orch-task-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+}
+
+.orch-task-name {
+  font-weight: 700;
+}
+
+.orch-task-meta {
+  color: var(--muted);
+  font-size: 11.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+}
+
+.orch-task-status {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.orch-task-status.done { color: var(--ok); }
+.orch-task-status.running,
+.orch-task-status.queued { color: var(--accent); }
+.orch-task-status.failed,
+.orch-task-status.canceled { color: var(--error); }
+
+.orch-task-output {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border);
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.orch-task-error {
+  margin-top: 6px;
+  color: var(--error);
+  font-size: 12px;
+}
+
+.bubble.user .msg-actor {
+  background: rgba(255, 255, 255, 0.22);
+  color: #fff;
+}
