@@ -82,26 +82,310 @@ function escapeHTML(s) {
   })[c]);
 }
 
-// Safe, intentionally small Markdown subset. Everything is escaped first.
-function renderMarkdown(text) {
-  const parts = String(text || "").split(/```/);
-  let html = "";
-  parts.forEach((part, i) => {
-    if (i % 2 === 1) {
-      const code = part.replace(/^[a-zA-Z0-9_+-]*\n/, "");
-      html += "<pre><code>" + escapeHTML(code) + "</code></pre>";
-      return;
+/* ---------------- markdown ---------------- */
+
+// Small, self-contained Markdown renderer for agent replies. Everything from
+// the model is escaped; only the tags emitted here can reach innerHTML.
+function safeUrl(raw) {
+  const url = String(raw || "").trim();
+  if (!url || /[\u0000-\u001f\s]/.test(url)) return "";
+  if (/^(https?:\/\/|mailto:|\/(?!\/)|#)/i.test(url)) return url;
+  return "";
+}
+
+function formatInline(s) {
+  s = s.replace(/\*\*\*([^*\n]+)\*\*\*/g, "<strong><em>$1</em></strong>");
+  s = s.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+  s = s.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, "$1<em>$2</em>");
+  s = s.replace(/(^|[^\w])__([^_\n]+)__(?!\w)/g, "$1<strong>$2</strong>");
+  s = s.replace(/(^|[^\w])_([^_\n]+)_(?!\w)/g, "$1<em>$2</em>");
+  s = s.replace(/~~([^~\n]+)~~/g, "<del>$1</del>");
+  return s;
+}
+
+function renderInline(text) {
+  const tokens = [];
+  const stash = (html) => {
+    tokens.push(html);
+    return "\u0000" + (tokens.length - 1) + "\u0000";
+  };
+  const restore = (s) => s.replace(/\u0000(\d+)\u0000/g, (_, n) => tokens[Number(n)] ?? "");
+
+  let s = String(text || "").replace(/\u0000/g, "");
+
+  // Inline code spans are stashed first so emphasis/link rules leave them alone.
+  s = s.replace(/(`+)([^\n]*?)\1/g, (_, ticks, code) => {
+    let c = code;
+    if (c.length >= 2 && c.startsWith(" ") && c.endsWith(" ") && c.trim() !== "") {
+      c = c.slice(1, -1);
     }
-    let out = escapeHTML(part);
-    out = out.replace(/`([^`]+)`/g, "<code>$1</code>");
-    out = out.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
-    out = out.replace(
-      /(https?:\/\/[^\s<]+)/g,
-      '<a href="$1" target="_blank" rel="noreferrer">$1</a>',
-    );
-    out = out.replace(/\n/g, "<br>");
-    html += out;
+    return stash("<code>" + escapeHTML(c) + "</code>");
   });
+
+  s = s.replace(/!\[([^\]]*)\]\(([^)\s]+)(?:\s+"([^"]*)")?\)/g, (m, alt, url, title) => {
+    const src = safeUrl(url);
+    if (!src) return m;
+    const titleAttr = title ? ' title="' + escapeHTML(title) + '"' : "";
+    return stash(
+      '<img src="' + escapeHTML(src) + '" alt="' + escapeHTML(alt) + '"' + titleAttr + ' loading="lazy">',
+    );
+  });
+
+  s = s.replace(/\[([^\]]+)\]\(([^)\s]+)(?:\s+"([^"]*)")?\)/g, (m, label, url, title) => {
+    const href = safeUrl(url);
+    if (!href) return m;
+    const titleAttr = title ? ' title="' + escapeHTML(title) + '"' : "";
+    const labelHtml = restore(formatInline(escapeHTML(label)));
+    return stash(
+      '<a href="' + escapeHTML(href) + '"' + titleAttr + ' target="_blank" rel="noreferrer">' +
+        labelHtml + "</a>",
+    );
+  });
+
+  s = s.replace(/https?:\/\/[^\s<>"'`]+/g, (url) => {
+    let clean = url;
+    let suffix = "";
+    while (/[.,;:!?]$/.test(clean)) {
+      suffix = clean.slice(-1) + suffix;
+      clean = clean.slice(0, -1);
+    }
+    while (clean.endsWith(")")) {
+      const opens = (clean.match(/\(/g) || []).length;
+      const closes = (clean.match(/\)/g) || []).length;
+      if (closes <= opens) break;
+      suffix = ")" + suffix;
+      clean = clean.slice(0, -1);
+    }
+    if (!clean) return url;
+    return stash(
+      '<a href="' + escapeHTML(clean) + '" target="_blank" rel="noreferrer">' +
+        escapeHTML(clean) + "</a>",
+    ) + suffix;
+  });
+
+  s = formatInline(escapeHTML(s));
+  s = s.replace(/\n/g, "<br>");
+  return restore(s);
+}
+
+function splitTableRow(line) {
+  let s = line.trim();
+  if (s.startsWith("|")) s = s.slice(1);
+  if (s.endsWith("|") && !s.endsWith("\\|")) s = s.slice(0, -1);
+  const cells = [];
+  let cur = "";
+  let inCode = false;
+  for (let j = 0; j < s.length; j++) {
+    const ch = s[j];
+    if (ch === "\\" && s[j + 1] === "|") {
+      cur += "|";
+      j++;
+      continue;
+    }
+    if (ch === "`") {
+      inCode = !inCode;
+      cur += ch;
+      continue;
+    }
+    if (ch === "|" && !inCode) {
+      cells.push(cur.trim());
+      cur = "";
+      continue;
+    }
+    cur += ch;
+  }
+  cells.push(cur.trim());
+  return cells;
+}
+
+function isTableDelimiter(line) {
+  if (!line || !line.includes("-")) return false;
+  const cells = splitTableRow(line);
+  return cells.length > 0 && cells.every((c) => /^:?-{1,}:?$/.test(c.trim()));
+}
+
+function tableAlign(cell) {
+  const t = cell.trim();
+  const left = t.startsWith(":");
+  const right = t.endsWith(":");
+  if (left && right) return "center";
+  if (right) return "right";
+  if (left) return "left";
+  return "";
+}
+
+const listItemRe = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/;
+
+function parseList(lines, start, baseIndent) {
+  const first = lines[start].match(listItemRe);
+  const ordered = /^\d/.test(first[2]);
+  const items = [];
+  let i = start;
+
+  while (i < lines.length) {
+    const line = lines[i];
+    if (/^\s*$/.test(line)) {
+      let k = i + 1;
+      while (k < lines.length && /^\s*$/.test(lines[k])) k++;
+      const nextItem = k < lines.length ? lines[k].match(listItemRe) : null;
+      if (nextItem && nextItem[1].length >= baseIndent) {
+        i = k;
+        continue;
+      }
+      break;
+    }
+    const m = line.match(listItemRe);
+    if (!m) {
+      if (items.length && /^\s+/.test(line)) {
+        items[items.length - 1].html += "<br>" + renderInline(line.trim());
+        i++;
+        continue;
+      }
+      break;
+    }
+    const indent = m[1].length;
+    if (indent < baseIndent) break;
+    if (indent > baseIndent) {
+      if (!items.length) break;
+      const [nested, next] = parseList(lines, i, indent);
+      items[items.length - 1].html += nested;
+      i = next;
+      continue;
+    }
+    if (/^\d/.test(m[2]) !== ordered) break;
+    let body = m[3];
+    let cls = "";
+    let prefix = "";
+    const task = body.match(/^\[([ xX])\]\s+(.*)$/);
+    if (task) {
+      const checked = task[1].toLowerCase() === "x";
+      prefix = '<input type="checkbox" disabled' + (checked ? " checked" : "") + "> ";
+      body = task[2];
+      cls = ' class="task-item"';
+    }
+    items.push({ html: prefix + renderInline(body), cls });
+    i++;
+  }
+
+  const tag = ordered ? "ol" : "ul";
+  let html = "<" + tag + ">";
+  for (const item of items) {
+    html += "<li" + item.cls + ">" + item.html + "</li>";
+  }
+  html += "</" + tag + ">";
+  return [html, i];
+}
+
+function isBlockStart(lines, i) {
+  const line = lines[i];
+  if (/^\s*$/.test(line)) return true;
+  if (/^\s{0,3}(`{3,}|~{3,})/.test(line)) return true;
+  if (/^\s{0,3}#{1,6}\s+/.test(line)) return true;
+  if (/^\s{0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/.test(line)) return true;
+  if (/^\s{0,3}>/.test(line)) return true;
+  if (listItemRe.test(line)) return true;
+  if (line.includes("|") && i + 1 < lines.length && isTableDelimiter(lines[i + 1])) return true;
+  return false;
+}
+
+function renderMarkdown(text) {
+  const lines = String(text || "").replace(/\r\n?/g, "\n").split("\n");
+  let html = "";
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i];
+
+    if (/^\s*$/.test(line)) {
+      i++;
+      continue;
+    }
+
+    const fence = line.match(/^\s{0,3}(`{3,}|~{3,})\s*([^\s`]*)/);
+    if (fence) {
+      const marker = fence[1][0];
+      const minLen = fence[1].length;
+      const lang = fence[2] || "";
+      const closer = new RegExp("^\\s{0,3}" + marker + "{" + minLen + ",}\\s*$");
+      const code = [];
+      i++;
+      while (i < lines.length && !closer.test(lines[i])) {
+        code.push(lines[i]);
+        i++;
+      }
+      if (i < lines.length) i++;
+      const cls = lang ? ' class="language-' + escapeHTML(lang) + '"' : "";
+      html += "<pre><code" + cls + ">" + escapeHTML(code.join("\n")) + "</code></pre>";
+      continue;
+    }
+
+    const heading = line.match(/^\s{0,3}(#{1,6})\s+(.*)$/);
+    if (heading) {
+      const level = heading[1].length;
+      const headingText = heading[2].replace(/\s+#+\s*$/, "").trim();
+      html += "<h" + level + ">" + renderInline(headingText) + "</h" + level + ">";
+      i++;
+      continue;
+    }
+
+    if (/^\s{0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/.test(line)) {
+      html += "<hr>";
+      i++;
+      continue;
+    }
+
+    if (/^\s{0,3}>/.test(line)) {
+      const quoted = [];
+      while (i < lines.length && /^\s{0,3}>/.test(lines[i])) {
+        quoted.push(lines[i].replace(/^\s{0,3}>\s?/, ""));
+        i++;
+      }
+      html += "<blockquote>" + renderMarkdown(quoted.join("\n")) + "</blockquote>";
+      continue;
+    }
+
+    if (line.includes("|") && i + 1 < lines.length && isTableDelimiter(lines[i + 1])) {
+      const headCells = splitTableRow(line);
+      const aligns = splitTableRow(lines[i + 1]).map(tableAlign);
+      i += 2;
+      const alignAttr = (idx) => (aligns[idx] ? ' style="text-align:' + aligns[idx] + '"' : "");
+      let table = '<div class="table-wrap"><table><thead><tr>';
+      headCells.forEach((cell, idx) => {
+        table += "<th" + alignAttr(idx) + ">" + renderInline(cell) + "</th>";
+      });
+      table += "</tr></thead><tbody>";
+      while (i < lines.length && lines[i].trim() !== "" && lines[i].includes("|")) {
+        const cells = splitTableRow(lines[i]);
+        table += "<tr>";
+        for (let c = 0; c < headCells.length; c++) {
+          table += "<td" + alignAttr(c) + ">" + renderInline(cells[c] || "") + "</td>";
+        }
+        table += "</tr>";
+        i++;
+      }
+      html += table + "</tbody></table></div>";
+      continue;
+    }
+
+    if (listItemRe.test(line)) {
+      const [listHtml, next] = parseList(lines, i, line.match(listItemRe)[1].length);
+      html += listHtml;
+      i = next;
+      continue;
+    }
+
+    const para = [];
+    while (i < lines.length && !isBlockStart(lines, i)) {
+      para.push(lines[i]);
+      i++;
+    }
+    if (!para.length) {
+      i++;
+      continue;
+    }
+    html += "<p>" + renderInline(para.join("\n")) + "</p>";
+  }
+
   return html;
 }
 

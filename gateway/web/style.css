@@ -643,6 +643,113 @@ button {
   color: var(--accent);
 }
 
+.bubble .text > :first-child {
+  margin-top: 0;
+}
+
+.bubble .text > :last-child {
+  margin-bottom: 0;
+}
+
+.bubble .text p {
+  margin: 0.55em 0;
+}
+
+.bubble .text h1,
+.bubble .text h2,
+.bubble .text h3,
+.bubble .text h4,
+.bubble .text h5,
+.bubble .text h6 {
+  margin: 0.85em 0 0.45em;
+  line-height: 1.35;
+  font-weight: 650;
+}
+
+.bubble .text h1 { font-size: 1.35em; }
+.bubble .text h2 { font-size: 1.22em; }
+.bubble .text h3 { font-size: 1.1em; }
+.bubble .text h4,
+.bubble .text h5,
+.bubble .text h6 { font-size: 1em; }
+
+.bubble .text ul,
+.bubble .text ol {
+  margin: 0.55em 0;
+  padding-left: 1.45em;
+}
+
+.bubble .text li {
+  margin: 0.22em 0;
+}
+
+.bubble .text li > ul,
+.bubble .text li > ol {
+  margin: 0.22em 0;
+}
+
+.bubble .text li.task-item {
+  list-style: none;
+  margin-left: -1.2em;
+}
+
+.bubble .text li.task-item input {
+  margin: 0 0.4em 0 0;
+  vertical-align: -1px;
+  accent-color: var(--accent);
+}
+
+.bubble .text blockquote {
+  margin: 0.6em 0;
+  padding: 0.1em 0.85em;
+  border-left: 3px solid var(--accent);
+  background: var(--surface-2);
+  border-radius: 0 8px 8px 0;
+  color: var(--muted);
+}
+
+.bubble .text hr {
+  margin: 0.9em 0;
+  border: 0;
+  border-top: 1px solid var(--border);
+}
+
+.bubble .text .table-wrap {
+  margin: 0.65em 0;
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+
+.bubble .text table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.94em;
+}
+
+.bubble .text th,
+.bubble .text td {
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+  vertical-align: top;
+}
+
+.bubble .text th {
+  background: var(--surface-2);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.bubble .text tr:last-child td {
+  border-bottom: 0;
+}
+
+.bubble .text img {
+  max-width: 100%;
+  border-radius: 8px;
+}
+
 .reasoning {
   margin-bottom: 10px;
   padding: 8px 10px;
