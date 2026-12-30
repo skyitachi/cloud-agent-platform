@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <title>Cloud Agent · Substrate</title>
+  <script>
+    try {
+      const t = localStorage.getItem("ccs_theme");
+      if (t === "light" || t === "dark") document.documentElement.dataset.theme = t;
+    } catch {}
+  </script>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div class="app" id="app">
+    <aside class="sidebar" id="sidebar">
+      <div class="brand">
+        <div class="brand-mark">✦</div>
+        <div class="brand-text">
+          <strong>Cloud Agent</strong>
+          <span>Substrate web agent</span>
+        </div>
+      </div>
+
+      <button class="new-chat" id="new-chat" type="button">
+        <span class="plus">＋</span> 新对话
+      </button>
+
+      <div class="session-head">
+        <span>会话</span>
+        <span id="session-count" class="muted"></span>
+      </div>
+      <div class="session-list" id="session-list"></div>
+
+      <div class="sidebar-footer">
+        <div class="user-card">
+          <div class="avatar" id="actor-avatar">A</div>
+          <div class="user-meta">
+            <div id="actor-name">actor</div>
+            <div id="actor-role" class="muted">substrate actor</div>
+          </div>
+        </div>
+        <div class="footer-actions">
+          <button class="icon-btn" id="theme-btn" type="button" title="切换主题" aria-label="切换主题">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a9 9 0 1 0 9 9 7 7 0 0 1-9-9Z"/></svg>
+          </button>
+        </div>
+      </div>
+    </aside>
+
+    <div class="backdrop" id="backdrop" hidden></div>
+
+    <main class="main">
+      <header class="topbar">
+        <button class="icon-btn menu-btn" id="menu-btn" type="button" title="菜单" aria-label="菜单">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+        </button>
+        <div class="title-block">
+          <h1 id="session-title">新对话</h1>
+          <p id="session-sub" class="muted">与运行在 Agent Substrate 上的 Agent 协作</p>
+        </div>
+        <div class="topbar-actions">
+          <div class="select-wrap compact">
+            <select id="model-select" aria-label="模型">
+              <option id="model-option" value="">deepseek-flash</option>
+            </select>
+          </div>
+          <span class="status" id="status">
+            <span class="status-dot"></span>
+            <span id="status-text">就绪</span>
+          </span>
+        </div>
+      </header>
+
+      <section class="messages" id="messages" aria-live="polite"></section>
+
+      <footer class="composer-wrap">
+        <div class="composer" id="composer">
+          <textarea id="input" rows="1" placeholder="给 Agent 发消息…（Enter 发送，Shift+Enter 换行）"></textarea>
+          <button class="send-btn" id="send-btn" type="button" title="发送" aria-label="发送">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
+          </button>
+        </div>
+        <div class="composer-hint" id="composer-hint">运行在 gVisor 沙箱中的 Actor · 挂起后自动恢复</div>
+      </footer>
+    </main>
+  </div>
+  <script src="/app.js"></script>
+</body>
+</html>

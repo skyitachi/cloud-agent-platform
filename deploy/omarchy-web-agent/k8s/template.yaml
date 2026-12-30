@@ -1,0 +1,34 @@
+# ActorTemplate (protojson ateapi.ActorTemplate) for the web chat agent.
+# Rendered by deploy.sh: ${IMAGE} is the digest-pinned workload image and
+# ${ANTHROPIC_API_KEY} is the DeepSeek token used by Claude Code inside the
+# actor. Create with `kubectl ate create actor-template -f <rendered>`.
+metadata:
+  atespace: web-agent-demo
+  name: web-agent-chat
+workerSelector:
+  matchLabels:
+    workload: web-agent-chat
+containers:
+- name: web
+  image: ${IMAGE}
+  env:
+  - name: ANTHROPIC_API_KEY
+    value: "${ANTHROPIC_API_KEY}"
+  wakeupProbe:
+    httpGet:
+      path: /healthz
+      port: 80
+  volumeMounts:
+  - name: data
+    mountPath: /data
+resources:
+  limits:
+    cpuMillicores: 1000
+    memoryBytes: 2147483648 # 2Gi
+snapshotConfig:
+  goldenSnapshotConfig:
+    mode: GOLDEN_SNAPSHOT_MODE_ENABLED
+  preferredFidelity: SNAPSHOT_FIDELITY_MEMORY
+volumes:
+- name: data
+  durableDir: {}

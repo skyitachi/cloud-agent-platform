@@ -1,0 +1,27 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: web-agent-demo
+  labels:
+    ate.dev/api-access: "true"
+---
+apiVersion: ate.dev/v1
+kind: WorkerPool
+metadata:
+  name: web-agent-pool
+  namespace: web-agent-demo
+  labels:
+    workload: web-agent-chat
+spec:
+  replicas: 1
+  workerImage: ${WORKER_IMAGE}
+  template:
+    resources:
+      limits:
+        cpu: "1"
+        memory: 2560Mi
+      requests:
+        cpu: 250m
+        memory: 2560Mi
+  sandboxClasses:
+  - name: gvisor

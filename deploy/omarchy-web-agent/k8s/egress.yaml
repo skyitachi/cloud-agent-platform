@@ -1,0 +1,10 @@
+# Egress policy for the web chat actor: only the LLM endpoint (DeepSeek's
+# Anthropic-compatible API) is reachable; everything else is denied by the
+# egress gateway. TLS passthrough so Claude Code needs no custom CA bundle.
+rules:
+- tlsPassthrough:
+    hostnames:
+    - api.deepseek.com
+    ports:
+      numbers:
+      - 443
