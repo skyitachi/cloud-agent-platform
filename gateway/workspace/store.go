@@ -55,6 +55,14 @@ type Backend interface {
 	Sweep(ctx context.Context, minAge time.Duration) (int, error)
 }
 
+// BlobPresigner is an optional interface implemented by object-storage backends
+// (such as S3/RustFS) to offload blob transfers directly between sandboxes and
+// object storage using short-lived presigned URLs.
+type BlobPresigner interface {
+	PresignGetBlob(ctx context.Context, tenantID, sha string, ttl time.Duration) (string, error)
+	PresignPutBlob(ctx context.Context, tenantID, sha string, ttl time.Duration) (string, error)
+}
+
 // Hydrate/Dehydrate request/response shapes exchanged with the sandbox
 // runtime. The runtime calls the gateway's internal workspace endpoints using
 // BaseURL + Token.

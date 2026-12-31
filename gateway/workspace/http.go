@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 
 	"gateway/contracts"
 	"gateway/llmproxy"
@@ -28,12 +29,21 @@ type InternalHandler struct {
 	MaxTurnStagingBytes   int64
 	MaxTenantStagingBytes int64
 
+	// Direct object-storage offload via presigned URLs. Enabled automatically
+	// when Store implements BlobPresigner unless DisablePresign is true.
+	DisablePresign bool
+	PresignTTL     time.Duration
+
 	mu            sync.Mutex
 	manifestCache map[string]map[string]struct{}
 	manifestOrder []string
 }
 
-const maxCachedManifests = 256
+const (
+	maxCachedManifests = 256
+	maxPresignBatch    = 500
+	defaultPresignTTL  = 15 * time.Minute
+)
 
 func (h *InternalHandler) stagingTracker() *Staging {
 	h.mu.Lock()
@@ -73,10 +83,27 @@ func (q *quotaReader) Read(p []byte) (int, error) {
 func (h *InternalHandler) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /internal/workspaces/{id}/manifest", h.manifest)
+	mux.HandleFunc("POST /internal/workspaces/{id}/blobs/presign-get", h.presignGet)
+	mux.HandleFunc("POST /internal/workspaces/{id}/blobs/presign-put", h.presignPut)
 	mux.HandleFunc("HEAD /internal/workspaces/{id}/blobs/{sha}", h.headBlob)
 	mux.HandleFunc("GET /internal/workspaces/{id}/blobs/{sha}", h.getBlob)
 	mux.HandleFunc("PUT /internal/workspaces/{id}/blobs/{sha}", h.putBlob)
 	return mux
+}
+
+func (h *InternalHandler) presigner() (BlobPresigner, time.Duration, bool) {
+	if h.DisablePresign || h.Store == nil {
+		return nil, 0, false
+	}
+	p, ok := h.Store.(BlobPresigner)
+	if !ok {
+		return nil, 0, false
+	}
+	ttl := h.PresignTTL
+	if ttl <= 0 {
+		ttl = defaultPresignTTL
+	}
+	return p, ttl, true
 }
 
 type syncAuth struct {
@@ -348,6 +375,154 @@ func (h *InternalHandler) putBlob(w http.ResponseWriter, r *http.Request) {
 	}
 	staging.Record(a.turnID, a.tenantID, a.workspaceID, sha, qr.n)
 	w.WriteHeader(http.StatusCreated)
+}
+
+type presignGetRequest struct {
+	SHAs []string `json:"shas"`
+}
+
+type presignGetResponse struct {
+	Supported bool              `json:"supported"`
+	URLs      map[string]string `json:"urls,omitempty"`
+}
+
+func (h *InternalHandler) presignGet(w http.ResponseWriter, r *http.Request) {
+	a, ok := h.authorize(w, r, r.PathValue("id"))
+	if !ok {
+		return
+	}
+	presigner, ttl, supported := h.presigner()
+	if !supported {
+		writeJSON(w, http.StatusOK, presignGetResponse{Supported: false})
+		return
+	}
+	var req presignGetRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	if len(req.SHAs) > maxPresignBatch {
+		writeErr(w, http.StatusBadRequest, "too many shas in presign request")
+		return
+	}
+	urls := make(map[string]string, len(req.SHAs))
+	for _, sha := range req.SHAs {
+		if _, dup := urls[sha]; dup {
+			continue
+		}
+		if !shaRe.MatchString(sha) {
+			writeErr(w, http.StatusBadRequest, "invalid sha")
+			return
+		}
+		visible, err := h.blobVisible(r.Context(), a, sha)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if !visible {
+			writeErr(w, http.StatusNotFound, "not found")
+			return
+		}
+		u, err := presigner.PresignGetBlob(r.Context(), a.tenantID, sha, ttl)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "presign get: "+err.Error())
+			return
+		}
+		urls[sha] = u
+	}
+	writeJSON(w, http.StatusOK, presignGetResponse{Supported: true, URLs: urls})
+}
+
+type presignPutItem struct {
+	SHA  string `json:"sha"`
+	Size int64  `json:"size"`
+}
+
+type presignPutRequest struct {
+	Blobs []presignPutItem `json:"blobs"`
+}
+
+type presignPutResponse struct {
+	Supported bool              `json:"supported"`
+	URLs      map[string]string `json:"urls,omitempty"`
+	Existing  []string          `json:"existing,omitempty"`
+}
+
+func (h *InternalHandler) presignPut(w http.ResponseWriter, r *http.Request) {
+	a, ok := h.authorize(w, r, r.PathValue("id"))
+	if !ok {
+		return
+	}
+	presigner, ttl, supported := h.presigner()
+	if !supported {
+		writeJSON(w, http.StatusOK, presignPutResponse{Supported: false})
+		return
+	}
+	var req presignPutRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	if len(req.Blobs) > maxPresignBatch {
+		writeErr(w, http.StatusBadRequest, "too many blobs in presign request")
+		return
+	}
+	maxBlob := h.MaxBlobBytes
+	if maxBlob <= 0 {
+		maxBlob = 100 << 20
+	}
+	maxTurn := h.MaxTurnStagingBytes
+	if maxTurn <= 0 {
+		maxTurn = 512 << 20
+	}
+	maxTenant := h.MaxTenantStagingBytes
+	if maxTenant <= 0 {
+		maxTenant = 2 << 30
+	}
+	staging := h.stagingTracker()
+	urls := make(map[string]string, len(req.Blobs))
+	existing := make([]string, 0)
+	seen := make(map[string]struct{}, len(req.Blobs))
+
+	for _, item := range req.Blobs {
+		if _, dup := seen[item.SHA]; dup {
+			continue
+		}
+		seen[item.SHA] = struct{}{}
+		if !shaRe.MatchString(item.SHA) || item.Size < 0 {
+			writeErr(w, http.StatusBadRequest, "invalid blob spec")
+			return
+		}
+		if exists, err := h.Store.HasBlob(r.Context(), a.tenantID, item.SHA); err == nil && exists {
+			existing = append(existing, item.SHA)
+			continue
+		}
+		if item.Size > maxBlob {
+			writeErr(w, http.StatusRequestEntityTooLarge, "blob exceeds upload quota")
+			return
+		}
+		turnUsed, wsUsed, tenantUsed := staging.Usage(a.turnID, a.tenantID, a.workspaceID)
+		if turnUsed+item.Size > maxTurn || tenantUsed+item.Size > maxTenant {
+			writeErr(w, http.StatusRequestEntityTooLarge, "workspace upload staging quota exceeded")
+			return
+		}
+		if q := a.workspace.QuotaBytes; q > 0 && a.workspace.UsedBytes+wsUsed+item.Size > q {
+			writeErr(w, http.StatusRequestEntityTooLarge, "workspace upload staging quota exceeded")
+			return
+		}
+		u, err := presigner.PresignPutBlob(r.Context(), a.tenantID, item.SHA, ttl)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "presign put: "+err.Error())
+			return
+		}
+		staging.Record(a.turnID, a.tenantID, a.workspaceID, item.SHA, item.Size)
+		urls[item.SHA] = u
+	}
+	writeJSON(w, http.StatusOK, presignPutResponse{
+		Supported: true,
+		URLs:      urls,
+		Existing:  existing,
+	})
 }
 
 func jsonNumber(n int64) string {

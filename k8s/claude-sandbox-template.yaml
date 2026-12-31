@@ -67,6 +67,14 @@ spec:
             port: 18080
           - protocol: TCP
             port: 8080
+      # Direct S3/RustFS object storage for presigned workspace blob offload.
+      - to:
+          - podSelector:
+              matchLabels:
+                app: rustfs
+        ports:
+          - protocol: TCP
+            port: 9000
       - to:
           - ipBlock:
               cidr: 0.0.0.0/0

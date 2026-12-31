@@ -188,6 +188,38 @@ func (s *S3) HasBlob(ctx context.Context, tenantID, sha string) (bool, error) {
 	return true, nil
 }
 
+// PresignGetBlob issues a short-lived SigV4 GET URL for direct sandbox download.
+func (s *S3) PresignGetBlob(ctx context.Context, tenantID, sha string, ttl time.Duration) (string, error) {
+	key, err := s.blobKey(tenantID, sha)
+	if err != nil {
+		return "", err
+	}
+	if ttl <= 0 {
+		ttl = 15 * time.Minute
+	}
+	u, err := s.client.PresignedGetObject(ctx, s.bucket, key, ttl, nil)
+	if err != nil {
+		return "", err
+	}
+	return u.String(), nil
+}
+
+// PresignPutBlob issues a short-lived SigV4 PUT URL for direct sandbox upload.
+func (s *S3) PresignPutBlob(ctx context.Context, tenantID, sha string, ttl time.Duration) (string, error) {
+	key, err := s.blobKey(tenantID, sha)
+	if err != nil {
+		return "", err
+	}
+	if ttl <= 0 {
+		ttl = 15 * time.Minute
+	}
+	u, err := s.client.PresignedPutObject(ctx, s.bucket, key, ttl)
+	if err != nil {
+		return "", err
+	}
+	return u.String(), nil
+}
+
 func (s *S3) PutManifest(ctx context.Context, tenantID, workspaceID string, version int64, m Manifest) (string, error) {
 	key, err := s.manifestKey(tenantID, workspaceID, version)
 	if err != nil {

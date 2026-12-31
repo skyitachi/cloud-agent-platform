@@ -368,6 +368,84 @@ function payloadWorkspaceDir(payload) {
   return dir;
 }
 
+const PRESIGN_BATCH_SIZE = 200;
+
+async function presignGetBlobs(base, wsID, token, shas) {
+  const unique = Array.from(new Set(shas.filter(Boolean)));
+  if (unique.length === 0) return new Map();
+  const urls = new Map();
+  for (let i = 0; i < unique.length; i += PRESIGN_BATCH_SIZE) {
+    const batch = unique.slice(i, i + PRESIGN_BATCH_SIZE);
+    let res;
+    try {
+      res = await fetch(`${base}/internal/workspaces/${wsID}/blobs/presign-get`, {
+        method: "POST",
+        headers: syncHeaders(token, { "Content-Type": "application/json" }),
+        body: JSON.stringify({ shas: batch }),
+      });
+    } catch {
+      return null;
+    }
+    if (!res.ok) return null;
+    const data = await res.json().catch(() => null);
+    if (!data || !data.supported || !data.urls) return null;
+    for (const [sha, u] of Object.entries(data.urls)) {
+      urls.set(sha, u);
+    }
+  }
+  return urls;
+}
+
+async function presignPutBlobs(base, wsID, token, items) {
+  if (items.length === 0) return { urls: new Map(), existing: new Set() };
+  const urls = new Map();
+  const existing = new Set();
+  for (let i = 0; i < items.length; i += PRESIGN_BATCH_SIZE) {
+    const batch = items.slice(i, i + PRESIGN_BATCH_SIZE).map((it) => ({ sha: it.sha, size: it.size }));
+    let res;
+    try {
+      res = await fetch(`${base}/internal/workspaces/${wsID}/blobs/presign-put`, {
+        method: "POST",
+        headers: syncHeaders(token, { "Content-Type": "application/json" }),
+        body: JSON.stringify({ blobs: batch }),
+      });
+    } catch {
+      return null;
+    }
+    if (res.status === 413) {
+      const text = await res.text().catch(() => "");
+      throw new Error(`workspace upload quota exceeded: HTTP 413 ${text.slice(0, 200)}`);
+    }
+    if (!res.ok) return null;
+    const data = await res.json().catch(() => null);
+    if (!data || !data.supported) return null;
+    for (const sha of data.existing || []) existing.add(sha);
+    for (const [sha, u] of Object.entries(data.urls || {})) urls.set(sha, u);
+  }
+  return { urls, existing };
+}
+
+async function fetchBlobStream(base, wsID, token, sha, presignedMap) {
+  const directURL = presignedMap?.get(sha);
+  if (directURL) {
+    try {
+      // Never forward the gateway bearer token to S3/RustFS presigned URLs.
+      const res = await fetch(directURL);
+      if (res.ok && res.body) return res;
+      console.error(`[workspace-sync] direct GET ${sha.slice(0, 12)} returned HTTP ${res.status}; falling back to gateway`);
+    } catch (err) {
+      console.error(`[workspace-sync] direct GET ${sha.slice(0, 12)} failed (${err?.message || err}); falling back to gateway`);
+    }
+  }
+  const res = await fetch(`${base}/internal/workspaces/${wsID}/blobs/${sha}`, {
+    headers: syncHeaders(token),
+  });
+  if (!res.ok || !res.body) {
+    throw new Error(`download blob ${String(sha).slice(0, 12)}: HTTP ${res.status}`);
+  }
+  return res;
+}
+
 async function hydrateWorkspace(payload) {
   const workspaceDir = payloadWorkspaceDir(payload);
   await fsp.mkdir(workspaceDir, { recursive: true });
@@ -393,20 +471,20 @@ async function hydrateWorkspace(payload) {
 
   const base = String(payload.base_url || "").replace(/\/+$/, "");
   const wsID = encodeURIComponent(payload.workspace_id || "");
+  const presignedMap = await presignGetBlobs(base, wsID, payload.token, files.map((f) => f.sha256));
   let totalBytes = 0;
   const download = async (e) => {
     const full = workspaceFull(workspaceDir, e.path);
     await fsp.mkdir(path.dirname(full), { recursive: true });
-    const res = await fetch(`${base}/internal/workspaces/${wsID}/blobs/${e.sha256}`, {
-      headers: syncHeaders(payload.token),
-    });
-    if (!res.ok || !res.body) {
-      throw new Error(`download blob ${e.sha256.slice(0, 12)}: HTTP ${res.status}`);
-    }
+    const res = await fetchBlobStream(base, wsID, payload.token, e.sha256, presignedMap);
     const tmp = path.join(path.dirname(full), `.ccs-tmp-${crypto.randomBytes(6).toString("hex")}`);
     try {
       await pipeline(Readable.fromWeb(res.body), fs.createWriteStream(tmp));
       const st = await fsp.stat(tmp);
+      if (e.sha256) {
+        const got = await hashFile(tmp);
+        if (got !== e.sha256) throw new Error(`blob checksum mismatch: ${e.path}`);
+      }
       totalBytes += st.size;
       const mode = e.path.startsWith(".workspace/") ? 0o444 : (e.mode ? e.mode & 0o777 : 0o644);
       await fsp.chmod(tmp, mode);
@@ -417,7 +495,8 @@ async function hydrateWorkspace(payload) {
     }
   };
 
-  // Bounded concurrency so a large tree does not open hundreds of sockets.
+  // Higher concurrency when downloading directly from object storage.
+  const concurrency = presignedMap ? 8 : 4;
   let next = 0;
   const worker = async () => {
     while (true) {
@@ -426,7 +505,7 @@ async function hydrateWorkspace(payload) {
       await download(files[i]);
     }
   };
-  await Promise.all(Array.from({ length: Math.min(4, files.length || 1) }, worker));
+  await Promise.all(Array.from({ length: Math.min(concurrency, files.length || 1) }, worker));
 
   for (const l of links) {
     const full = workspaceFull(workspaceDir, l.path);
@@ -513,12 +592,11 @@ async function hydrateWorkspaceIncremental(payload) {
   let totalBytes = 0;
   let downloaded = 0;
   let skipped = 0;
-  const download = async (e) => {
+
+  // Identify files that actually differ from the manifest before presigning.
+  const toDownload = [];
+  for (const e of files) {
     const full = workspaceFull(workspaceDir, e.path);
-    await fsp.mkdir(path.dirname(full), { recursive: true });
-    if (e.path.startsWith(".workspace/")) {
-      await fsp.chmod(path.dirname(full), 0o755).catch(() => {});
-    }
     const mode = e.path.startsWith(".workspace/") ? 0o444 : (e.mode ? e.mode & 0o777 : 0o644);
     const st = await fsp.lstat(full).catch(() => null);
     if (st && st.isFile() && st.size === e.size) {
@@ -527,15 +605,19 @@ async function hydrateWorkspaceIncremental(payload) {
       if (same) {
         if ((st.mode & 0o777) !== mode) await fsp.chmod(full, mode).catch(() => {});
         skipped++;
-        return;
+        continue;
       }
     }
-    const res = await fetch(`${base}/internal/workspaces/${wsID}/blobs/${e.sha256}`, {
-      headers: syncHeaders(payload.token),
-    });
-    if (!res.ok || !res.body) {
-      throw new Error(`download blob ${String(e.sha256).slice(0, 12)}: HTTP ${res.status}`);
+    toDownload.push({ e, full, mode });
+  }
+
+  const presignedMap = await presignGetBlobs(base, wsID, payload.token, toDownload.map((x) => x.e.sha256));
+  const download = async ({ e, full, mode }) => {
+    await fsp.mkdir(path.dirname(full), { recursive: true });
+    if (e.path.startsWith(".workspace/")) {
+      await fsp.chmod(path.dirname(full), 0o755).catch(() => {});
     }
+    const res = await fetchBlobStream(base, wsID, payload.token, e.sha256, presignedMap);
     const tmp = path.join(path.dirname(full), `.ccs-tmp-${crypto.randomBytes(6).toString("hex")}`);
     try {
       await pipeline(Readable.fromWeb(res.body), fs.createWriteStream(tmp));
@@ -554,15 +636,16 @@ async function hydrateWorkspaceIncremental(payload) {
     }
   };
 
+  const concurrency = presignedMap ? 8 : 4;
   let next = 0;
   const worker = async () => {
     while (true) {
       const i = next++;
-      if (i >= files.length) return;
-      await download(files[i]);
+      if (i >= toDownload.length) return;
+      await download(toDownload[i]);
     }
   };
-  await Promise.all(Array.from({ length: Math.min(4, files.length || 1) }, worker));
+  await Promise.all(Array.from({ length: Math.min(concurrency, toDownload.length || 1) }, worker));
 
   for (const l of links) {
     const full = workspaceFull(workspaceDir, l.path);
@@ -612,9 +695,9 @@ async function dehydrateWorkspace(payload) {
   const entries = [];
   let sizeBytes = 0;
   let fileCount = 0;
+  const pendingBySha = new Map();
 
-  const ensureBlob = async (sha, full) => {
-    if (knownShas.has(sha)) return;
+  const uploadViaGateway = async (sha, full) => {
     const head = await fetch(`${base}/internal/workspaces/${wsID}/blobs/${sha}`, {
       method: "HEAD",
       headers: syncHeaders(payload.token),
@@ -634,7 +717,6 @@ async function dehydrateWorkspace(payload) {
     } else if (!head.ok) {
       throw new Error(`check blob ${sha.slice(0, 12)}: HTTP ${head.status}`);
     }
-    knownShas.add(sha);
   };
 
   const walk = async (dirFull, dirRel) => {
@@ -660,7 +742,9 @@ async function dehydrateWorkspace(payload) {
       const entry = { path: rel, type: "file", size: lst.size, mode, sha256: sha };
       const prev = baseByPath.get(rel);
       if (!(prev && prev.type === "file" && prev.sha256 === sha && prev.size === lst.size && prev.mode === mode)) {
-        await ensureBlob(sha, full);
+        if (!knownShas.has(sha) && !pendingBySha.has(sha)) {
+          pendingBySha.set(sha, { sha, full, size: lst.size });
+        }
       }
       entries.push(entry);
       sizeBytes += lst.size;
@@ -668,6 +752,47 @@ async function dehydrateWorkspace(payload) {
     }
   };
   await walk(workspaceDir, "");
+
+  const pending = Array.from(pendingBySha.values());
+  if (pending.length > 0) {
+    const presign = await presignPutBlobs(base, wsID, payload.token, pending);
+    const toUpload = presign
+      ? pending.filter((it) => !presign.existing.has(it.sha))
+      : pending;
+    const concurrency = presign ? 6 : 4;
+    let next = 0;
+    const worker = async () => {
+      while (true) {
+        const i = next++;
+        if (i >= toUpload.length) return;
+        const { sha, full, size } = toUpload[i];
+        const directURL = presign?.urls.get(sha);
+        if (directURL) {
+          try {
+            // Direct PUT to object storage; omit gateway bearer token.
+            const res = await fetch(directURL, {
+              method: "PUT",
+              headers: {
+                "Content-Type": "application/octet-stream",
+                "Content-Length": String(size),
+              },
+              body: Readable.toWeb(fs.createReadStream(full)),
+              duplex: "half",
+            });
+            if (res.ok) {
+              uploaded++;
+              continue;
+            }
+            console.error(`[workspace-sync] direct PUT ${sha.slice(0, 12)} returned HTTP ${res.status}; falling back to gateway`);
+          } catch (err) {
+            console.error(`[workspace-sync] direct PUT ${sha.slice(0, 12)} failed (${err?.message || err}); falling back to gateway`);
+          }
+        }
+        await uploadViaGateway(sha, full);
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(concurrency, toUpload.length || 1) }, worker));
+  }
 
   entries.sort((a, b) => a.path.localeCompare(b.path));
   return { ok: true, entries, size_bytes: sizeBytes, file_count: fileCount, uploaded };

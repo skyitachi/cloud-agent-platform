@@ -95,6 +95,8 @@ func main() {
 	s3AutoCreate := flag.Bool("s3-auto-create-bucket", false, "create S3 bucket if missing")
 	migrateToS3 := flag.Bool("migrate-storage-to-s3", false, "one-shot migrate local snapshots/workspaces into configured S3, update DB URIs, then exit")
 	workspaceURL := flag.String("workspace-url", "http://ccs-gateway.default.svc:8080", "gateway base URL reachable from sandbox runtime for workspace sync")
+	workspacePresign := flag.Bool("workspace-presign", true, "issue S3/RustFS presigned URLs so sandboxes transfer workspace blobs directly without proxying through gateway")
+	workspacePresignTTL := flag.Duration("workspace-presign-ttl", 15*time.Minute, "TTL of presigned S3/RustFS workspace blob URLs")
 	workspaceGCInterval := flag.Duration("workspace-gc-interval", 10*time.Minute, "workspace snapshot/blob GC interval; 0 disables")
 	workspaceKeepVersions := flag.Int("workspace-keep-versions", 20, "number of recent workspace manifest versions to keep")
 	workspaceGCMinAge := flag.Duration("workspace-gc-min-age", time.Hour, "minimum blob age before GC sweeps it")
@@ -497,7 +499,14 @@ func main() {
 	}
 
 	// Internal workspace CAS sync endpoints (per-turn bearer token auth).
-	internalWS := &workspace.InternalHandler{Store: workspaceStore, State: sessionStore, Issuer: llmIssuer, Staging: uploadStaging}
+	internalWS := &workspace.InternalHandler{
+		Store:          workspaceStore,
+		State:          sessionStore,
+		Issuer:         llmIssuer,
+		Staging:        uploadStaging,
+		DisablePresign: !*workspacePresign,
+		PresignTTL:     *workspacePresignTTL,
+	}
 	mux.Handle("/internal/", internalWS.Handler())
 
 	// Web chat UI, same origin. The browser calls /api/* and this process
