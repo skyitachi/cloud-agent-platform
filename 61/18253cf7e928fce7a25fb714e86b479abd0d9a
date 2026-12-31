@@ -1,0 +1,28 @@
+gateway/actor/lock_cleanup_test.go
+  h_5a1c62fd74efa2 1-36
+gateway/actor/manager.go
+  h_5a1c62fd74efa2 97-102,160,164,167-170,172-193,195-206,415-416,1012-1013,1219-1220,1260-1261,1287,1301-1302,1315,1340-1341,1344
+gateway/sandbox/manager.go
+  h_5a1c62fd74efa2 148,216,667-671,684-687,850-857,860,862,864-878,895-896,1187-1190,1198,1202,1205-1214,1216,1218-1219,1221-1224,1226-1233,1235,1237,1240-1244,1246,1249-1250,1252-1254,1256-1257,1259,1261,1264,1268-1269,1271,1275-1311,1387,1397,1423-1428
+gateway/sandbox/warm.go
+  h_5a1c62fd74efa2 66-69
+gateway/workspace/http.go
+  h_5a1c62fd74efa2 31-33,36-37,141-144,146-147,150-159,173,175-176,179-196
+gateway/workspace/http_cache_test.go
+  h_5a1c62fd74efa2 1-100
+gateway/workspace/store.go
+  h_5a1c62fd74efa2 66,70-76
+k8s/claude-sandbox-template.yaml
+  h_5a1c62fd74efa2 73,145,147
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "6118253cf7e928fce7a25fb714e86b479abd0d9a",
+  "prompts": {},
+  "humans": {
+    "h_5a1c62fd74efa2": {
+      "author": "skyitachi <skbysp@gmail.com>"
+    }
+  }
+}
