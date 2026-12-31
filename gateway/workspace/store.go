@@ -63,13 +63,17 @@ type SyncRequest struct {
 	BaseURL     string `json:"base_url"`
 	Token       string `json:"token"`
 	WorkspaceID string `json:"workspace_id"`
+	Incremental bool   `json:"incremental,omitempty"`
 }
 
 type HydrateResponse struct {
-	OK      bool   `json:"ok"`
-	Entries int    `json:"entries"`
-	Bytes   int64  `json:"bytes"`
-	Error   string `json:"error,omitempty"`
+	OK         bool   `json:"ok"`
+	Entries    int    `json:"entries"`
+	Bytes      int64  `json:"bytes"`
+	Downloaded int    `json:"downloaded,omitempty"`
+	Skipped    int    `json:"skipped,omitempty"`
+	Removed    int    `json:"removed,omitempty"`
+	Error      string `json:"error,omitempty"`
 }
 
 type DehydrateResponse struct {

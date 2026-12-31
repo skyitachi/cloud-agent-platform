@@ -28,8 +28,12 @@ type InternalHandler struct {
 	MaxTurnStagingBytes   int64
 	MaxTenantStagingBytes int64
 
-	mu sync.Mutex
+	mu            sync.Mutex
+	manifestCache map[string]map[string]struct{}
+	manifestOrder []string
 }
+
+const maxCachedManifests = 256
 
 func (h *InternalHandler) stagingTracker() *Staging {
 	h.mu.Lock()
@@ -134,11 +138,25 @@ func (h *InternalHandler) authorize(w http.ResponseWriter, r *http.Request, work
 // committed manifest. Blobs are content-addressed inside a tenant, so without
 // this check one workspace could read another workspace's blob by guessing its
 // sha256.
+//
+// Committed snapshots are immutable by ID, so we cache snapshotID -> sha set
+// in memory to avoid O(N) DB + S3 manifest fetches and O(N^2) linear scans
+// during multi-file workspace hydration.
 func (h *InternalHandler) blobVisible(ctx context.Context, a syncAuth, sha string) (bool, error) {
-	if a.workspace.CurrentSnapshotID == "" {
+	snapID := a.workspace.CurrentSnapshotID
+	if snapID == "" {
 		return false, nil
 	}
-	snap, err := h.State.GetWorkspaceSnapshot(ctx, a.tenantID, a.workspace.CurrentSnapshotID)
+	cacheKey := a.tenantID + ":" + snapID
+	h.mu.Lock()
+	if shas, ok := h.manifestCache[cacheKey]; ok {
+		h.mu.Unlock()
+		_, found := shas[sha]
+		return found, nil
+	}
+	h.mu.Unlock()
+
+	snap, err := h.State.GetWorkspaceSnapshot(ctx, a.tenantID, snapID)
 	if errors.Is(err, store.ErrNotFound) {
 		return false, nil
 	}
@@ -152,12 +170,30 @@ func (h *InternalHandler) blobVisible(ctx context.Context, a syncAuth, sha strin
 	if err != nil {
 		return false, err
 	}
+	shas := make(map[string]struct{}, len(m.Entries))
 	for _, e := range m.Entries {
-		if e.Type == "file" && e.SHA256 == sha {
-			return true, nil
+		if e.Type == "file" && e.SHA256 != "" {
+			shas[e.SHA256] = struct{}{}
 		}
 	}
-	return false, nil
+
+	h.mu.Lock()
+	if h.manifestCache == nil {
+		h.manifestCache = make(map[string]map[string]struct{})
+	}
+	if _, exists := h.manifestCache[cacheKey]; !exists {
+		if len(h.manifestOrder) >= maxCachedManifests {
+			evict := h.manifestOrder[0]
+			h.manifestOrder = h.manifestOrder[1:]
+			delete(h.manifestCache, evict)
+		}
+		h.manifestCache[cacheKey] = shas
+		h.manifestOrder = append(h.manifestOrder, cacheKey)
+	}
+	h.mu.Unlock()
+
+	_, found := shas[sha]
+	return found, nil
 }
 
 func (h *InternalHandler) manifest(w http.ResponseWriter, r *http.Request) {

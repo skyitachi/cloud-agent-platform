@@ -94,7 +94,12 @@ type Manager struct {
 	http      *http.Client
 
 	mu    sync.Mutex
-	locks map[string]*sync.Mutex
+	locks map[string]*actorLockEntry
+}
+
+type actorLockEntry struct {
+	mu   sync.Mutex
+	refs int
 }
 
 func New(client SandboxClient, st store.Store, br broker.Broker, cfg Config) *Manager {
@@ -152,19 +157,53 @@ func New(client SandboxClient, st store.Store, br broker.Broker, cfg Config) *Ma
 		pods:      cfg.Pods,
 		snapshots: cfg.Snapshots,
 		http:      &http.Client{Timeout: 5 * time.Second},
-		locks:     map[string]*sync.Mutex{},
+		locks:     map[string]*actorLockEntry{},
 	}
 }
 
-func (m *Manager) actorLock(actorID string) *sync.Mutex {
+func (m *Manager) acquireActorLockEntry(actorID string) *actorLockEntry {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	l, ok := m.locks[actorID]
-	if !ok {
-		l = &sync.Mutex{}
-		m.locks[actorID] = l
+	if m.locks == nil {
+		m.locks = map[string]*actorLockEntry{}
 	}
-	return l
+	entry, ok := m.locks[actorID]
+	if !ok {
+		entry = &actorLockEntry{}
+		m.locks[actorID] = entry
+	}
+	entry.refs++
+	return entry
+}
+
+func (m *Manager) releaseActorLockEntry(actorID string, entry *actorLockEntry) {
+	m.mu.Lock()
+	entry.refs--
+	if entry.refs == 0 && m.locks[actorID] == entry {
+		delete(m.locks, actorID)
+	}
+	m.mu.Unlock()
+}
+
+func (m *Manager) lockActor(actorID string) func() {
+	entry := m.acquireActorLockEntry(actorID)
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		m.releaseActorLockEntry(actorID, entry)
+	}
+}
+
+func (m *Manager) tryLockActor(actorID string) (func(), bool) {
+	entry := m.acquireActorLockEntry(actorID)
+	if !entry.mu.TryLock() {
+		m.releaseActorLockEntry(actorID, entry)
+		return nil, false
+	}
+	return func() {
+		entry.mu.Unlock()
+		m.releaseActorLockEntry(actorID, entry)
+	}, true
 }
 
 func (m *Manager) defaultHarness() string {
@@ -373,9 +412,8 @@ func (m *Manager) ResumeActorForTurn(ctx context.Context, sess contracts.Session
 			return ResumeResult{}, err
 		}
 	}
-	lock := m.actorLock(a.ID)
-	lock.Lock()
-	defer lock.Unlock()
+	unlock := m.lockActor(a.ID)
+	defer unlock()
 
 	a, err = m.store.GetActor(ctx, sess.TenantID, a.ID)
 	if err != nil {
@@ -971,9 +1009,8 @@ func (m *Manager) attachClaim(ctx context.Context, wk store.Worker, poolName str
 // with IdleTTL == 0 or uncommitted/failed turns suspend. Failed turns NEVER
 // checkpoint.
 func (m *Manager) AfterTurn(ctx context.Context, a contracts.Actor, wk store.Worker, sb *agentsandbox.Sandbox, committed bool, committedWSVersion, committedCPVersion int64) {
-	lock := m.actorLock(a.ID)
-	lock.Lock()
-	defer lock.Unlock()
+	unlock := m.lockActor(a.ID)
+	defer unlock()
 
 	ttl := m.effectiveIdleTTL(a)
 	if committed && ttl > 0 {
@@ -1179,9 +1216,8 @@ func mkString(vals ...string) string {
 // checkpoint and the prior snapshot pointer is left for the caller to
 // invalidate.
 func (m *Manager) SuspendWarmIdleActor(ctx context.Context, tenantID, actorID string, allowCheckpoint bool) error {
-	lock := m.actorLock(actorID)
-	lock.Lock()
-	defer lock.Unlock()
+	unlock := m.lockActor(actorID)
+	defer unlock()
 	cur, err := m.store.GetActor(ctx, tenantID, actorID)
 	if err != nil {
 		return err
@@ -1221,8 +1257,8 @@ func (m *Manager) Reap(ctx context.Context) {
 		if a.IdleSince == nil || a.IdleSince.After(now.Add(-ttl)) {
 			continue
 		}
-		lock := m.actorLock(a.ID)
-		if !lock.TryLock() {
+		unlock, locked := m.tryLockActor(a.ID)
+		if !locked {
 			continue
 		}
 		cur, cerr := m.store.GetActor(ctx, a.TenantID, a.ID)
@@ -1248,7 +1284,7 @@ func (m *Manager) Reap(ctx context.Context) {
 				}
 			}
 		}
-		lock.Unlock()
+		unlock()
 	}
 
 	expired, err := m.store.ListExpiredWorkers(ctx, now)
@@ -1262,8 +1298,8 @@ func (m *Manager) Reap(ctx context.Context) {
 				_ = m.store.ReleaseWorker(ctx, wk.TenantID, wk.ID)
 				continue
 			}
-			lock := m.actorLock(wk.ActorID)
-			if !lock.TryLock() {
+			unlock, locked := m.tryLockActor(wk.ActorID)
+			if !locked {
 				continue
 			}
 			cur, cerr := m.store.GetActor(ctx, wk.TenantID, wk.ActorID)
@@ -1276,7 +1312,7 @@ func (m *Manager) Reap(ctx context.Context) {
 				m.deleteClaim(ctx, wk.ClaimName)
 				_ = m.store.ReleaseWorker(ctx, wk.TenantID, wk.ID)
 			}
-			lock.Unlock()
+			unlock()
 		}
 	}
 
@@ -1301,11 +1337,11 @@ func (m *Manager) Reap(ctx context.Context) {
 }
 
 func (m *Manager) recoverStaleActor(ctx context.Context, a contracts.Actor, reason string) {
-	lock := m.actorLock(a.ID)
-	if !lock.TryLock() {
+	unlock, locked := m.tryLockActor(a.ID)
+	if !locked {
 		return
 	}
-	defer lock.Unlock()
+	defer unlock()
 	cur, err := m.store.GetActor(ctx, a.TenantID, a.ID)
 	if err != nil || (cur.Status != contracts.ActorResuming && cur.Status != contracts.ActorSuspending) {
 		return

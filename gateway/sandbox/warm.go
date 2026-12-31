@@ -63,9 +63,10 @@ type warmEntry struct {
 }
 
 type hydrateOptions struct {
-	skipWorkspace  bool
-	skipCheckpoint bool
-	cleanAgentHome bool
+	skipWorkspace        bool
+	skipCheckpoint       bool
+	cleanAgentHome       bool
+	incrementalWorkspace bool
 }
 
 func (m *Manager) now() time.Time {

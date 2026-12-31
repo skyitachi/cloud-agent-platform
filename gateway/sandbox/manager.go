@@ -145,7 +145,7 @@ type Manager struct {
 	runs   map[string]*activeRun
 
 	orchMu    sync.Mutex
-	orchLocks map[string]*sync.Mutex
+	orchLocks map[string]*keyedMutex
 
 	warmMu      sync.Mutex
 	warm        map[string]*warmEntry
@@ -213,7 +213,7 @@ func newWithProvider(provider sandboxProvider, st store.Store, br broker.Broker,
 		tenantSems: map[string]chan struct{}{},
 		dispatched: map[string]bool{},
 		runs:       map[string]*activeRun{},
-		orchLocks:  map[string]*sync.Mutex{},
+		orchLocks:  map[string]*keyedMutex{},
 		warm:       map[string]*warmEntry{},
 		httpClient: &http.Client{Transport: &http.Transport{
 			Proxy:                 nil,
@@ -664,6 +664,11 @@ func (m *Manager) runTurn(tenantID, sessionID, turnID string) {
 			// rootfs/volumes resumes need the per-session tarball restore.
 			skipCheckpoint: !resume.NeedsAgentHomeHydrate,
 			skipWorkspace:  !resume.NeedsWorkspaceSync && resume.HydratedWorkspaceVersion == expectedWS,
+			// When reusing a warm Pod or resuming a memory/rootfs snapshot,
+			// the workspace likely already has most files on disk.
+			incrementalWorkspace: resume.Reused ||
+				resume.RestoredFidelity == contracts.FidelityMemory ||
+				resume.RestoredFidelity == contracts.FidelityRootfs,
 		}
 	} else {
 		if warm, hit := m.takeWarm(ctx, tenantID, workspaceID, harness); hit {
@@ -676,9 +681,10 @@ func (m *Manager) runTurn(tenantID, sessionID, turnID string) {
 				// Skip workspace hydrate only when the workspace version matches
 				// and it's the same session (so cross-session .workspace/
 				// transcripts stay fresh when another session takes over).
-				skipWorkspace:  sameSession && warm.workspaceVersion == expectedWS,
-				skipCheckpoint: sameSession && warm.checkpointVersion == expectedCP,
-				cleanAgentHome: !(sameSession && warm.checkpointVersion == expectedCP),
+				skipWorkspace:        sameSession && warm.workspaceVersion == expectedWS,
+				skipCheckpoint:       sameSession && warm.checkpointVersion == expectedCP,
+				cleanAgentHome:       !(sameSession && warm.checkpointVersion == expectedCP),
+				incrementalWorkspace: true,
 			}
 			if hydrateOpts.skipWorkspace {
 				metrics.CounterAdd("ccs_sandbox_warm_hydrate_skipped_total", "Turns that skipped workspace CAS hydrate via IDLE_WARM", 1)
@@ -841,18 +847,36 @@ func (m *Manager) runTurn(tenantID, sessionID, turnID string) {
 	}
 }
 
-func (m *Manager) orchestrationLock(orchestrationID string) *sync.Mutex {
+type keyedMutex struct {
+	mu   sync.Mutex
+	refs int
+}
+
+// lockOrchestration acquires a per-orchestration mutex and returns an unlock
+// function that deletes the map entry once no goroutines hold or wait on it.
+func (m *Manager) lockOrchestration(orchestrationID string) func() {
 	m.orchMu.Lock()
-	defer m.orchMu.Unlock()
 	if m.orchLocks == nil {
-		m.orchLocks = map[string]*sync.Mutex{}
+		m.orchLocks = map[string]*keyedMutex{}
 	}
-	l, ok := m.orchLocks[orchestrationID]
+	entry, ok := m.orchLocks[orchestrationID]
 	if !ok {
-		l = &sync.Mutex{}
-		m.orchLocks[orchestrationID] = l
+		entry = &keyedMutex{}
+		m.orchLocks[orchestrationID] = entry
 	}
-	return l
+	entry.refs++
+	m.orchMu.Unlock()
+
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		m.orchMu.Lock()
+		entry.refs--
+		if entry.refs == 0 && m.orchLocks[orchestrationID] == entry {
+			delete(m.orchLocks, orchestrationID)
+		}
+		m.orchMu.Unlock()
+	}
 }
 
 // syncOrchestrationOnTurnEnd propagates a turn's terminal state to its
@@ -868,9 +892,8 @@ func (m *Manager) syncOrchestrationOnTurnEnd(ctx context.Context, tenantID, sess
 		ctx, cancel = context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 	}
-	lock := m.orchestrationLock(turn.OrchestrationID)
-	lock.Lock()
-	defer lock.Unlock()
+	unlock := m.lockOrchestration(turn.OrchestrationID)
+	defer unlock()
 
 	status := turn.Status
 	finishedAt := time.Now().UTC()
@@ -1161,8 +1184,10 @@ func (m *Manager) hydrate(ctx context.Context, sb sandboxHandle, sess contracts.
 	}
 	needExtract := opts.cleanAgentHome
 
-	// Session/actor checkpoint (/agent-home).
-	if !opts.skipCheckpoint && m.cfg.Snapshots != nil {
+	restoreCheckpoint := func(cctx context.Context) (bool, error) {
+		if opts.skipCheckpoint || m.cfg.Snapshots == nil {
+			return false, nil
+		}
 		checkpointSnapID := ""
 		if actor.ID != "" {
 			checkpointSnapID = actor.CheckpointSnapshotID
@@ -1170,79 +1195,120 @@ func (m *Manager) hydrate(ctx context.Context, sb sandboxHandle, sess contracts.
 			// Never hydrate the primary actor's /agent-home into a fresh
 			// non-primary actor.
 			if checkpointSnapID == "" && actor.IsPrimary {
-				if ver, err := m.store.GetSessionVersion(ctx, sess.TenantID, sess.ID); err == nil {
+				if ver, err := m.store.GetSessionVersion(cctx, sess.TenantID, sess.ID); err == nil {
 					checkpointSnapID = ver.CheckpointSnapshotID
 				}
 			}
-		} else if ver, err := m.store.GetSessionVersion(ctx, sess.TenantID, sess.ID); err == nil {
+		} else if ver, err := m.store.GetSessionVersion(cctx, sess.TenantID, sess.ID); err == nil {
 			checkpointSnapID = ver.CheckpointSnapshotID
 		}
-		if checkpointSnapID != "" {
-			s, err := m.store.GetSnapshot(ctx, sess.TenantID, checkpointSnapID)
+		if checkpointSnapID == "" {
+			return false, nil
+		}
+		s, err := m.store.GetSnapshot(cctx, sess.TenantID, checkpointSnapID)
+		if err != nil {
+			return false, err
+		}
+		var restoreErr error
+		if runtimeURL != "" {
+			rc, err := m.cfg.Snapshots.GetStream(cctx, s.S3URI)
 			if err != nil {
-				return err
-			}
-			var restoreErr error
-			if runtimeURL != "" {
-				rc, err := m.cfg.Snapshots.GetStream(ctx, s.S3URI)
-				if err != nil {
-					restoreErr = err
-				} else {
-					restoreErr = m.putRuntimeFile(ctx, runtimeURL, ".ccs-home.tgz", rc)
-					_ = rc.Close()
-				}
+				restoreErr = err
 			} else {
-				data, err := m.cfg.Snapshots.Get(ctx, s.S3URI)
-				if err != nil {
-					restoreErr = err
-				} else {
-					restoreErr = sb.Write(ctx, ".ccs-home.tgz", data, agentsandbox.WithTimeout(2*time.Minute))
-				}
+				restoreErr = m.putRuntimeFile(cctx, runtimeURL, ".ccs-home.tgz", rc)
+				_ = rc.Close()
 			}
-			if restoreErr != nil {
-				if errors.Is(restoreErr, os.ErrNotExist) {
-					log.Printf("[sandbox] session %s: checkpoint object %s missing, restoring empty /agent-home",
-						sess.ID, s.S3URI)
-				} else {
-					return restoreErr
-				}
+		} else {
+			data, err := m.cfg.Snapshots.Get(cctx, s.S3URI)
+			if err != nil {
+				restoreErr = err
 			} else {
-				needExtract = true
+				restoreErr = sb.Write(cctx, ".ccs-home.tgz", data, agentsandbox.WithTimeout(2*time.Minute))
 			}
 		}
+		if restoreErr != nil {
+			if errors.Is(restoreErr, os.ErrNotExist) {
+				log.Printf("[sandbox] session %s: checkpoint object %s missing, restoring empty /agent-home",
+					sess.ID, s.S3URI)
+				return false, nil
+			}
+			return false, restoreErr
+		}
+		return true, nil
 	}
 
-	// Workspace: CAS manifest + blob hydrate via the runtime.
-	if !opts.skipWorkspace {
-		ws, err := m.store.GetWorkspace(ctx, sess.TenantID, workspaceID)
+	restoreWorkspace := func(wctx context.Context) (bool, error) {
+		if opts.skipWorkspace {
+			return false, nil
+		}
+		ws, err := m.store.GetWorkspace(wctx, sess.TenantID, workspaceID)
 		if err != nil {
-			return err
+			return false, err
 		}
 		if m.cfg.Workspaces != nil && ws.CurrentSnapshotID != "" {
-			if err := m.hydrateWorkspaceCAS(ctx, sb, sess, workspaceID, turnID, runtimeURL); err != nil {
-				return err
+			if err := m.hydrateWorkspaceCAS(wctx, sb, sess, workspaceID, turnID, runtimeURL, opts.incrementalWorkspace); err != nil {
+				return false, err
 			}
-		} else if m.cfg.Snapshots != nil {
+			return false, nil
+		}
+		if m.cfg.Snapshots != nil {
 			// Legacy pre-workspace-entity workspace snapshot.
-			if ver, err := m.store.GetSessionVersion(ctx, sess.TenantID, sess.ID); err == nil && ver.WorkspaceSnapshotID != "" {
-				s, err := m.store.GetSnapshot(ctx, sess.TenantID, ver.WorkspaceSnapshotID)
+			if ver, err := m.store.GetSessionVersion(wctx, sess.TenantID, sess.ID); err == nil && ver.WorkspaceSnapshotID != "" {
+				s, err := m.store.GetSnapshot(wctx, sess.TenantID, ver.WorkspaceSnapshotID)
 				if err != nil {
-					return err
+					return false, err
 				}
-				data, err := m.cfg.Snapshots.Get(ctx, s.S3URI)
+				data, err := m.cfg.Snapshots.Get(wctx, s.S3URI)
 				if err != nil {
 					if !errors.Is(err, os.ErrNotExist) {
-						return err
+						return false, err
 					}
 					log.Printf("[sandbox] session %s: legacy workspace object %s missing, restoring empty",
 						sess.ID, s.S3URI)
-				} else if err := sb.Write(ctx, ".ccs-ws.tgz", data, agentsandbox.WithTimeout(2*time.Minute)); err != nil {
-					return err
+				} else if err := sb.Write(wctx, ".ccs-ws.tgz", data, agentsandbox.WithTimeout(2*time.Minute)); err != nil {
+					return false, err
 				} else {
-					needExtract = true
+					return true, nil
 				}
 			}
 		}
+		return false, nil
+	}
+
+	// Run /agent-home checkpoint upload and /workspace CAS hydration in
+	// parallel: .ccs-home.tgz is preserved by workspace hydrate because
+	// .ccs-* control files are exempt from workspace pruning.
+	hctx, hcancel := context.WithCancel(ctx)
+	defer hcancel()
+	var (
+		wg                     sync.WaitGroup
+		cpExtract, wsExtract   bool
+		cpErr, wsErr           error
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		cpExtract, cpErr = restoreCheckpoint(hctx)
+		if cpErr != nil {
+			hcancel()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		wsExtract, wsErr = restoreWorkspace(hctx)
+		if wsErr != nil {
+			hcancel()
+		}
+	}()
+	wg.Wait()
+	if cpErr != nil {
+		return cpErr
+	}
+	if wsErr != nil {
+		return wsErr
+	}
+	if cpExtract || wsExtract {
+		needExtract = true
 	}
 
 	if !needExtract {
@@ -1318,7 +1384,7 @@ func (m *Manager) postRuntimeJSON(ctx context.Context, baseURL, path string, pay
 	return nil
 }
 
-func (m *Manager) hydrateWorkspaceCAS(ctx context.Context, sb sandboxHandle, sess contracts.Session, workspaceID, turnID, runtimeURL string) error {
+func (m *Manager) hydrateWorkspaceCAS(ctx context.Context, sb sandboxHandle, sess contracts.Session, workspaceID, turnID, runtimeURL string, incremental bool) error {
 	if m.cfg.WorkspaceURL == "" {
 		return errors.New("workspace sync URL not configured")
 	}
@@ -1328,7 +1394,7 @@ func (m *Manager) hydrateWorkspaceCAS(ctx context.Context, sb sandboxHandle, ses
 	}
 	payload, _ := json.Marshal(workspace.SyncRequest{
 		Workspace: "/workspace", BaseURL: strings.TrimRight(m.cfg.WorkspaceURL, "/"),
-		Token: token, WorkspaceID: workspaceID,
+		Token: token, WorkspaceID: workspaceID, Incremental: incremental,
 	})
 	var out workspace.HydrateResponse
 	if runtimeURL != "" {
@@ -1354,7 +1420,12 @@ func (m *Manager) hydrateWorkspaceCAS(ctx context.Context, sb sandboxHandle, ses
 	if !out.OK {
 		return fmt.Errorf("hydrate workspace: %s", nonEmpty(out.Error, "failed"))
 	}
-	log.Printf("[sandbox] workspace %s hydrated %d entries (%d bytes)", workspaceID, out.Entries, out.Bytes)
+	if incremental {
+		log.Printf("[sandbox] workspace %s incremental hydrate: entries=%d downloaded=%d skipped=%d removed=%d (%d bytes)",
+			workspaceID, out.Entries, out.Downloaded, out.Skipped, out.Removed, out.Bytes)
+	} else {
+		log.Printf("[sandbox] workspace %s hydrated %d entries (%d bytes)", workspaceID, out.Entries, out.Bytes)
+	}
 	return nil
 }
 
