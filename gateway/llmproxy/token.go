@@ -24,6 +24,7 @@ var (
 const (
 	ScopeLLM       = "llm"
 	ScopeWorkspace = "workspace"
+	ScopeEffects   = "effects"
 )
 
 // Claims are bound to one turn and one capability scope.

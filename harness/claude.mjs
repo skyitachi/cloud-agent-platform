@@ -7,6 +7,8 @@
 // Nothing here knows about HTTP, PostgreSQL, sessions, or tenants.
 import fs from "node:fs";
 import { query } from "@anthropic-ai/claude-agent-sdk";
+import { materializeSkills, skillPrompt } from "./skills.mjs";
+import { buildCanUseTool, buildEffectsMcpConfig, buildPreToolUseHook } from "./tool_guard.mjs";
 
 const SETTINGS_PATH = process.env.CLAUDE_SETTINGS_PATH || "/config/settings.json";
 const PARTIAL = (process.env.CCS_PARTIAL_MESSAGES || "0") === "1";
@@ -101,24 +103,21 @@ function buildPrompt(req) {
   return history ? `Conversation so far:\n${history}\n\nUser: ${current}` : current;
 }
 
-function skillPrompt(req) {
-  const skills = req.skills || [];
-  if (skills.length === 0) return "";
-  return (
-    "\n\nThe following user skills are active. Read their instructions and apply them when relevant:\n" +
-    skills
-      .map((s) => `\n## Skill: ${s.name}\n${s.instructions_md || s.description || ""}`)
-      .join("\n")
-  );
-}
-
-function buildOptions(req, settings, ctx) {
+function buildOptions(req, settings, ctx, skillIndex, hooksCtx) {
+  const mcpServers = buildEffectsMcpConfig(req);
+  const effectsHint = mcpServers
+    ? "\n\nFor any external side effects (sending messages, posting webhooks, or notifying external systems), always use the platform_effects MCP tools so calls are recorded and deduplicated via the control-plane outbox."
+    : "";
   const options = {
     cwd: req.workspace,
     settings,
     settingSources: ["project"],
     permissionMode: "acceptEdits",
     maxTurns: req.max_turns || 30,
+    canUseTool: buildCanUseTool(req),
+    hooks: {
+      PreToolUse: [{ hooks: [buildPreToolUseHook(req, hooksCtx)] }],
+    },
     systemPrompt: {
       type: "preset",
       preset: "claude_code",
@@ -126,10 +125,12 @@ function buildOptions(req, settings, ctx) {
         `You are running inside an isolated container. workspace=${req.workspace}, ` +
         `agent_home=${req.agent_home}. Only read and write files under the workspace. ` +
         `Never attempt to access /config, /home, /root, or any path outside the workspace.` +
+        effectsHint +
         (req.system_prompt ? `\n\n${req.system_prompt}` : "") +
-        skillPrompt(req),
+        skillPrompt(skillIndex),
     },
   };
+  if (mcpServers) options.mcpServers = mcpServers;
   if (innerSandbox) options.sandbox = settings.sandbox;
   if (req.model) options.model = req.model;
   if (req.resume?.native_id) options.resume = req.resume.native_id;
@@ -167,6 +168,8 @@ export async function runTurn(req, emit, ctx = {}) {
   let terminal = false;
   let sawTextDelta = false;
   let sawThinkingDelta = false;
+  let nativeSessionId = "";
+  let pendingApproval = null;
 
   const emitEvent = (kind, data) =>
     emit({
@@ -197,10 +200,27 @@ export async function runTurn(req, emit, ctx = {}) {
   try {
     const prompt = buildPrompt(req);
     const settings = buildSettings(req);
-    const options = buildOptions(req, settings, ctx);
+    const skillIndex = materializeSkills(req);
+    const options = buildOptions(req, settings, ctx, skillIndex, {
+      onPendingApproval(apr) {
+        if (!pendingApproval) {
+          pendingApproval = apr;
+          emitEvent("approval.required", {
+            approval_id: apr.approval_id,
+            tool_use_id: apr.tool_use_id || "",
+            tool_name: apr.tool_name,
+            tool_input: apr.tool_input ?? {},
+            rule: apr.rule || "",
+            kind: apr.kind || "tool",
+            reason: apr.reason || "",
+          });
+        }
+      },
+    });
 
     for await (const message of query({ prompt, options })) {
       if (message.type === "system" && message.subtype === "init") {
+        if (message.session_id) nativeSessionId = message.session_id;
         console.error(`[init] model=${message.model} session=${message.session_id}`);
         continue;
       }
@@ -258,6 +278,26 @@ export async function runTurn(req, emit, ctx = {}) {
       if (message.type === "result" && !terminal) {
         terminal = true;
         const usage = usageOf(message);
+        const resolvedNativeID = message.session_id || nativeSessionId || "";
+        if (pendingApproval) {
+          emitEvent("turn.waiting_approval", {
+            approval_id: pendingApproval.approval_id,
+            tool_use_id: pendingApproval.tool_use_id || "",
+            tool_name: pendingApproval.tool_name,
+            rule: pendingApproval.rule || "",
+            kind: pendingApproval.kind || "tool",
+            usage,
+            exit_code: 0,
+            native_id: resolvedNativeID,
+          });
+          return {
+            exitCode: 0,
+            usage,
+            native_id: resolvedNativeID,
+            waiting_approval: true,
+            approval_id: pendingApproval.approval_id,
+          };
+        }
         if (message.is_error) {
           emitEvent("turn.failed", {
             message: message.result || message.subtype || "turn failed",
@@ -270,13 +310,33 @@ export async function runTurn(req, emit, ctx = {}) {
           result: message.result || "",
           usage,
           exit_code: 0,
-          native_id: message.session_id,
+          native_id: resolvedNativeID,
         });
-        return { exitCode: 0, usage, native_id: message.session_id };
+        return { exitCode: 0, usage, native_id: resolvedNativeID };
       }
     }
 
     if (!terminal) {
+      if (pendingApproval) {
+        terminal = true;
+        emitEvent("turn.waiting_approval", {
+          approval_id: pendingApproval.approval_id,
+          tool_use_id: pendingApproval.tool_use_id || "",
+          tool_name: pendingApproval.tool_name,
+          rule: pendingApproval.rule || "",
+          kind: pendingApproval.kind || "tool",
+          usage: {},
+          exit_code: 0,
+          native_id: nativeSessionId,
+        });
+        return {
+          exitCode: 0,
+          usage: {},
+          native_id: nativeSessionId,
+          waiting_approval: true,
+          approval_id: pendingApproval.approval_id,
+        };
+      }
       emitEvent("turn.failed", { message: "stream ended without a result" });
       return { exitCode: 1, usage: {}, error: "stream ended without a result" };
     }

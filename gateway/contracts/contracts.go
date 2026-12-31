@@ -84,11 +84,12 @@ type Actor struct {
 type TurnStatus string
 
 const (
-	TurnQueued   TurnStatus = "queued"
-	TurnRunning  TurnStatus = "running"
-	TurnDone     TurnStatus = "done"
-	TurnFailed   TurnStatus = "failed"
-	TurnCanceled TurnStatus = "canceled"
+	TurnQueued          TurnStatus = "queued"
+	TurnRunning         TurnStatus = "running"
+	TurnWaitingApproval TurnStatus = "waiting_approval"
+	TurnDone            TurnStatus = "done"
+	TurnFailed          TurnStatus = "failed"
+	TurnCanceled        TurnStatus = "canceled"
 )
 
 // Message roles.
@@ -138,10 +139,11 @@ type Turn struct {
 	ExecutionActorID string     `json:"execution_actor_id,omitempty"`
 	ParentTurnID     string     `json:"parent_turn_id,omitempty"`
 	OrchestrationID  string     `json:"orchestration_id,omitempty"`
-	Status           TurnStatus `json:"status"`
-	ClientMsgID      string     `json:"client_msg_id,omitempty"`
-	CreatedAt        time.Time  `json:"created_at"`
-	FinishedAt       *time.Time `json:"finished_at,omitempty"`
+	Status           TurnStatus   `json:"status"`
+	ClientMsgID      string       `json:"client_msg_id,omitempty"`
+	ReplyTarget      *ReplyTarget `json:"reply_target,omitempty"`
+	CreatedAt        time.Time    `json:"created_at"`
+	FinishedAt       *time.Time   `json:"finished_at,omitempty"`
 }
 
 // Part is one piece of a canonical message.
@@ -190,9 +192,17 @@ const (
 	EventToolStarted     = "tool.started"
 	EventToolOutput      = "tool.output.delta"
 	EventToolCompleted   = "tool.completed"
-	EventTurnCompleted   = "turn.completed"
-	EventTurnFailed      = "turn.failed"
-	EventTurnCanceled    = "turn.canceled"
+	EventTurnCompleted       = "turn.completed"
+	EventTurnWaitingApproval = "turn.waiting_approval"
+	EventTurnFailed          = "turn.failed"
+	EventTurnCanceled        = "turn.canceled"
+
+	// Human-in-the-loop approval lifecycle events.
+	EventApprovalRequired = "approval.required"
+	EventApprovalApproved = "approval.approved"
+	EventApprovalRejected = "approval.rejected"
+	EventApprovalCanceled = "approval.canceled"
+	EventApprovalExpired  = "approval.expired"
 
 	// Actor lifecycle events (emitted by the control plane, not the runtime).
 	EventActorCreated          = "actor.created"
@@ -258,10 +268,12 @@ type TurnRequest struct {
 	Workspace    string       `json:"workspace"`
 	AgentHome    string       `json:"agent_home"`
 	SystemPrompt string       `json:"system_prompt,omitempty"`
-	Resume       *ResumeState `json:"resume,omitempty"`
-	LLM          *LLMBinding  `json:"llm,omitempty"`
-	Model        string       `json:"model,omitempty"`
-	MaxTurns     int          `json:"max_turns,omitempty"`
+	Resume       *ResumeState    `json:"resume,omitempty"`
+	LLM          *LLMBinding     `json:"llm,omitempty"`
+	Effects       *EffectsBinding `json:"effects,omitempty"`
+	ApprovedCalls []ApprovedCall  `json:"approved_calls,omitempty"`
+	Model        string          `json:"model,omitempty"`
+	MaxTurns     int             `json:"max_turns,omitempty"`
 }
 
 // Usage is the token accounting for a turn.

@@ -22,7 +22,9 @@ import crypto from "node:crypto";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { spawn, spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { getHarness } from "./harness/index.mjs";
+import { safePath as confinePath } from "./harness/path_confinement.mjs";
 import { runOnce } from "./cli.mjs";
 
 const PORT = Number(process.env.SANDBOX_PORT || 8888);
@@ -56,14 +58,8 @@ function touch() {
 // P0 single-writer runtime: at most one turn per Pod.
 let activeTurn = null; // { turnId, abortController }
 
-// resolve a caller-supplied path and refuse anything outside the base dir
-function safePath(p) {
-  const rel = decodeURIComponent(p || "").replace(/^\/+/, "");
-  const full = path.resolve(BASE_DIR, rel);
-  if (full !== BASE_DIR && !full.startsWith(BASE_DIR + path.sep)) {
-    throw new Error("Access denied: path must stay inside " + BASE_DIR);
-  }
-  return full;
+export function safePath(p, baseDir = BASE_DIR) {
+  return confinePath(p, baseDir);
 }
 
 function send(res, status, body, headers = {}) {
@@ -1110,7 +1106,14 @@ const server = http.createServer(async (req, res) => {
       if (!file) return send(res, 400, { message: "no file part in upload" });
       const full = safePath(file.filename);
       await fsp.mkdir(path.dirname(full), { recursive: true });
-      await fsp.writeFile(full, file.content);
+      const tmp = full + ".ccs-upload-" + crypto.randomBytes(6).toString("hex");
+      try {
+        await fsp.writeFile(tmp, file.content);
+        await fsp.rename(tmp, full);
+      } catch (err) {
+        await fsp.rm(tmp, { force: true }).catch(() => {});
+        return send(res, 500, { message: err.message });
+      }
       workspaceDirty = true;
       return send(res, 200, { message: `File '${file.filename}' uploaded successfully.` });
     }
@@ -1122,8 +1125,9 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 const cliArgs = process.argv.slice(2);
-if (cliArgs[0] === "--once") {
+if (isMain && cliArgs[0] === "--once") {
   const prompt =
     cliArgs.slice(1).join(" ").trim() ||
     "List the files in the current workspace and summarize what this project is.";
@@ -1133,7 +1137,7 @@ if (cliArgs[0] === "--once") {
       console.error(`[fatal] ${err?.stack || err}`);
       process.exit(1);
     });
-} else {
+} else if (isMain) {
   server.listen(PORT, "0.0.0.0", () => {
     console.error(`[server] listening on 0.0.0.0:${PORT}, base_dir=${BASE_DIR}, exec_timeout=${EXEC_TIMEOUT_MS / 1000}s`);
   });

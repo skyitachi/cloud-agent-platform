@@ -48,6 +48,7 @@ type TurnDispatcher interface {
 type Bot struct {
 	cfg       Config
 	client    *lark.Client
+	sender    Sender
 	dir       directory.Store
 	store     store.Store
 	broker    broker.Broker
@@ -62,6 +63,7 @@ func New(cfg Config, dir directory.Store, st store.Store, br broker.Broker, turn
 	b := &Bot{cfg: cfg, dir: dir, store: st, broker: br, turns: turns}
 	if cfg.AppID != "" && cfg.AppSecret != "" {
 		b.client = lark.NewClient(cfg.AppID, cfg.AppSecret)
+		b.sender = &larkSender{client: b.client}
 	}
 	return b
 }
@@ -220,17 +222,17 @@ func (b *Bot) handleMessage(ev *larkim.P2MessageReceiveV1) {
 		return
 	}
 
-	// 7. Run the turn and reply with the assistant text.
-	reply, err := b.runTurn(ctx, link.TenantID, link.UserID, sessionID, messageID, text)
-	if err != nil {
-		log.Printf("feishu: turn: %v", err)
-		b.reply(msg, "处理失败："+err.Error())
+	// 7. Durably enqueue the turn with its Feishu reply target and return
+	// immediately. The outbox worker delivers the reply once the turn commits,
+	// surviving gateway restarts and leader failovers.
+	if err := b.submitTurn(ctx, link.TenantID, link.UserID, sessionID, chatID, messageID, threadID, text); err != nil {
+		if errors.Is(err, store.ErrConflict) {
+			return // idempotent inbox dedup on repeated Feishu event delivery
+		}
+		log.Printf("feishu: submit turn: %v", err)
+		b.reply(msg, "提交任务失败："+err.Error())
 		return
 	}
-	if strings.TrimSpace(reply) == "" {
-		reply = "（Agent 没有返回文本）"
-	}
-	b.reply(msg, reply)
 }
 
 func (b *Bot) handleWorkspaceBind(ctx context.Context, msg *larkim.EventMessage, link contracts.IdentityLink, chatID, code string) {
@@ -416,28 +418,27 @@ func (b *Bot) createSessionBinding(ctx context.Context, tenantID, userID, agentI
 	return sess.ID, nil
 }
 
-type eventData struct {
-	Text    string `json:"text"`
-	Result  string `json:"result"`
-	Message string `json:"message"`
-}
-
-func (b *Bot) runTurn(ctx context.Context, tenantID, userID, sessionID, messageID, text string) (string, error) {
-	ch, cancel, err := b.broker.Subscribe(ctx, sessionID, 0)
-	if err != nil {
-		return "", err
-	}
-	defer cancel()
-
+func (b *Bot) submitTurn(ctx context.Context, tenantID, userID, sessionID, chatID, messageID, threadID, text string) error {
 	turnID := "turn_" + store.NewID()[:16]
 	msgID := "msg_" + store.NewID()[:16]
 	clientMsgID := "feishu:" + messageID
 	if messageID == "" {
 		clientMsgID = "feishu:" + turnID
 	}
+	replyOp := "feishu.reply"
+	if messageID == "" {
+		replyOp = "feishu.send"
+	}
 	turn := contracts.Turn{
-		ID: turnID, TenantID: tenantID, SessionID: sessionID, ActorID: userID,
+		ID: tenantTurnID(turnID), TenantID: tenantID, SessionID: sessionID, ActorID: userID,
 		Status: contracts.TurnQueued, ClientMsgID: clientMsgID,
+		ReplyTarget: &contracts.ReplyTarget{
+			Channel:   "feishu",
+			Operation: replyOp,
+			ChatID:    chatID,
+			MessageID: messageID,
+			ThreadID:  threadID,
+		},
 	}
 	userMsg := contracts.Message{
 		ID: msgID, TenantID: tenantID, SessionID: sessionID, TurnID: turnID,
@@ -452,46 +453,18 @@ func (b *Bot) runTurn(ctx context.Context, tenantID, userID, sessionID, messageI
 	}
 	stored, err := b.store.SubmitTurn(ctx, turn, userMsg, ev)
 	if err != nil {
-		if errors.Is(err, store.ErrConflict) {
-			return "这条消息正在处理中，请稍候。", nil
-		}
-		return "", err
+		return err
 	}
-	_ = b.broker.Publish(ctx, sessionID, stored)
-	b.turns.Dispatch(tenantID, sessionID, turnID)
-
-	var out strings.Builder
-	for {
-		select {
-		case e, ok := <-ch:
-			if !ok {
-				return out.String(), errors.New("event stream closed")
-			}
-			if e.TurnID != turnID {
-				continue
-			}
-			var d eventData
-			if len(e.Data) > 0 {
-				_ = json.Unmarshal(e.Data, &d)
-			}
-			switch e.Kind {
-			case contracts.EventAssistantText:
-				out.WriteString(d.Text)
-			case contracts.EventTurnCompleted:
-				if out.Len() == 0 && d.Result != "" {
-					out.WriteString(d.Result)
-				}
-				return out.String(), nil
-			case contracts.EventTurnFailed:
-				return "", errors.New(nonEmpty(d.Message, "处理失败"))
-			case contracts.EventTurnCanceled:
-				return "", errors.New("已取消")
-			}
-		case <-ctx.Done():
-			return "", errors.New("处理超时")
-		}
+	if b.broker != nil {
+		_ = b.broker.Publish(ctx, sessionID, stored)
 	}
+	if b.turns != nil {
+		b.turns.Dispatch(tenantID, sessionID, turnID)
+	}
+	return nil
 }
+
+func tenantTurnID(id string) string { return id }
 
 func (b *Bot) reply(msg *larkim.EventMessage, text string) {
 	if b.client == nil || msg == nil || msg.MessageId == nil {

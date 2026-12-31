@@ -284,6 +284,8 @@ echo "==> database init configmap"
   --from-file=0011_actors.sql="$MAN/0011_actors.sql" \
   --from-file=0012_substrate_runtime.sql="$MAN/0012_substrate_runtime.sql" \
   --from-file=0013_multi_actor.sql="$MAN/0013_multi_actor.sql" \
+  --from-file=0014_outbox.sql="$MAN/0014_outbox.sql" \
+  --from-file=0015_approvals.sql="$MAN/0015_approvals.sql" \
   --dry-run=client -o yaml | "${KC[@]}" apply -f -
 
 WORK="$(mktemp -d)"
@@ -499,6 +501,32 @@ if [ -f "$MAN/0013_multi_actor.sql" ]; then
     echo "    migration 0013_multi_actor.sql applied"
   else
     echo "WARN: migration 0013_multi_actor.sql not observed in schema_migrations yet" >&2
+  fi
+fi
+if [ -f "$MAN/0014_outbox.sql" ]; then
+  mig_ok=false
+  for _ in $(seq 1 30); do
+    mig="$("${KC[@]}" -n default exec deploy/ccs-postgres -- psql -U cloud -d cloud_agent -tAc "SELECT 1 FROM schema_migrations WHERE version='0014_outbox.sql'" 2>/dev/null | tr -d '[:space:]' || true)"
+    if [ "$mig" = "1" ]; then mig_ok=true; break; fi
+    sleep 2
+  done
+  if [ "$mig_ok" = "true" ]; then
+    echo "    migration 0014_outbox.sql applied"
+  else
+    echo "WARN: migration 0014_outbox.sql not observed in schema_migrations yet" >&2
+  fi
+fi
+if [ -f "$MAN/0015_approvals.sql" ]; then
+  mig_ok=false
+  for _ in $(seq 1 30); do
+    mig="$("${KC[@]}" -n default exec deploy/ccs-postgres -- psql -U cloud -d cloud_agent -tAc "SELECT 1 FROM schema_migrations WHERE version='0015_approvals.sql'" 2>/dev/null | tr -d '[:space:]' || true)"
+    if [ "$mig" = "1" ]; then mig_ok=true; break; fi
+    sleep 2
+  done
+  if [ "$mig_ok" = "true" ]; then
+    echo "    migration 0015_approvals.sql applied"
+  else
+    echo "WARN: migration 0015_approvals.sql not observed in schema_migrations yet" >&2
   fi
 fi
 

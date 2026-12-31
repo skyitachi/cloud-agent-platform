@@ -195,6 +195,9 @@ type TurnCommit struct {
 	WorkspaceSizeBytes    int64
 	WorkspaceFileCount    int
 	WorkspaceFencingToken int64
+
+	// Outbox deliveries enqueued atomically in the same transaction as the turn commit.
+	Outbox []contracts.OutboxDelivery
 }
 
 // ActorFilter narrows ListActors queries within a tenant.
@@ -372,6 +375,28 @@ type Store interface {
 	ListOrchestrations(ctx context.Context, tenantID, sessionID string, limit int) ([]contracts.ActorOrchestration, error)
 	UpdateOrchestrationStatus(ctx context.Context, tenantID, orchID string, status contracts.OrchestrationStatus, finishedAt *time.Time) error
 	UpdateOrchestrationTask(ctx context.Context, tenantID, taskID string, status contracts.TurnStatus, output, errMsg string, finishedAt *time.Time) error
+
+	// Transactional outbox for durable, idempotent external side effects.
+	EnqueueOutbox(ctx context.Context, d contracts.OutboxDelivery) (contracts.OutboxDelivery, error)
+	GetOutbox(ctx context.Context, tenantID, id string) (contracts.OutboxDelivery, error)
+	ClaimDueOutbox(ctx context.Context, channel string, now time.Time, lease time.Duration, limit int) ([]contracts.OutboxDelivery, error)
+	ClaimOutboxByID(ctx context.Context, id string, now time.Time, lease time.Duration) (contracts.OutboxDelivery, bool, error)
+	MarkOutboxSent(ctx context.Context, id string, result json.RawMessage, sentAt time.Time) error
+	MarkOutboxRetry(ctx context.Context, id string, nextAttemptAt time.Time, lastErr string, permanent bool) error
+	MarkOutboxNeedsHuman(ctx context.Context, id string, lastErr string) error
+	ReplayOutbox(ctx context.Context, tenantID, id string) (contracts.OutboxDelivery, error)
+	ListOutbox(ctx context.Context, tenantID string, status contracts.OutboxStatus, limit int) ([]contracts.OutboxDelivery, error)
+	ListOutboxByTurn(ctx context.Context, tenantID, turnID string) ([]contracts.OutboxDelivery, error)
+
+	// Durable human-in-the-loop approvals for suspend/resume turn gating.
+	CreateApproval(ctx context.Context, a contracts.Approval) (contracts.Approval, error)
+	GetApproval(ctx context.Context, tenantID, id string) (contracts.Approval, error)
+	ListApprovals(ctx context.Context, tenantID string, filter contracts.ApprovalFilter) ([]contracts.Approval, error)
+	DecideApproval(ctx context.Context, tenantID, id string, decision contracts.ApprovalStatus, decidedBy, note string, now time.Time) (contracts.Approval, error)
+	SetApprovalOutbox(ctx context.Context, tenantID, id, deliveryID string) error
+	SetApprovalResumeTurn(ctx context.Context, tenantID, id, resumeTurnID string) error
+	ListApprovalsByResumeTurn(ctx context.Context, tenantID, resumeTurnID string) ([]contracts.Approval, error)
+	CancelPendingApprovalsForTurn(ctx context.Context, tenantID, turnID, reason string) ([]contracts.Approval, error)
 }
 
 // prunableActorSnapshots computes GC candidates shared by the Postgres and

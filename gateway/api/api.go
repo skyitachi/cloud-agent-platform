@@ -15,6 +15,7 @@ import (
 	"gateway/broker"
 	"gateway/contracts"
 	"gateway/directory"
+	"gateway/outbox"
 	"gateway/planner"
 	"gateway/runtime"
 	"gateway/snapshot"
@@ -43,8 +44,10 @@ type API struct {
 	DefaultFidelity     string
 	AllowRunc           bool
 	Harness             string
-	AutoPlanner         planner.Planner
-	AutoPlannerTimeout  time.Duration
+	AutoPlanner        planner.Planner
+	AutoPlannerTimeout time.Duration
+	OutboxEngine       *outbox.Engine
+	OutboxNotify       func()
 }
 
 func New(s store.Store, b broker.Broker) *API {
@@ -81,6 +84,12 @@ func (a *API) Handler() http.Handler {
 	mux.HandleFunc("DELETE /v1/me/keys/{id}", a.revokeMyKey)
 	mux.HandleFunc("GET /v1/usage", a.usage)
 	mux.HandleFunc("GET /v1/audit", a.listAudit)
+	mux.HandleFunc("GET /v1/outbox", a.listOutbox)
+	mux.HandleFunc("POST /v1/outbox/{id}/replay", a.replayOutbox)
+	mux.HandleFunc("GET /v1/approvals", a.listApprovals)
+	mux.HandleFunc("GET /v1/approvals/{id}", a.getApproval)
+	mux.HandleFunc("POST /v1/approvals/{id}/approve", a.approveApproval)
+	mux.HandleFunc("POST /v1/approvals/{id}/reject", a.rejectApproval)
 	mux.HandleFunc("POST /v1/tenants/{id}/members/{userId}/keys", a.createMemberKey)
 	mux.HandleFunc("POST /v1/identity/feishu/code", a.createFeishuCode)
 	mux.HandleFunc("GET /v1/workspaces", a.listWorkspaces)
@@ -514,7 +523,7 @@ func (a *API) interrupt(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusInternalServerError, "get turn: "+err.Error())
 			return
 		}
-		if turn.SessionID != sess.ID || (turn.Status != contracts.TurnQueued && turn.Status != contracts.TurnRunning) {
+		if turn.SessionID != sess.ID || (turn.Status != contracts.TurnQueued && turn.Status != contracts.TurnRunning && turn.Status != contracts.TurnWaitingApproval) {
 			writeErr(w, http.StatusConflict, "turn is not active in this session")
 			return
 		}
@@ -573,6 +582,13 @@ func (a *API) interrupt(w http.ResponseWriter, r *http.Request) {
 	if err := a.Store.UpdateTurnStatus(ctx, p.TenantID, turn.ID, contracts.TurnCanceled, &now); err != nil {
 		writeErr(w, http.StatusInternalServerError, "cancel turn: "+err.Error())
 		return
+	}
+	if canceledApprovals, cerr := a.Store.CancelPendingApprovalsForTurn(ctx, p.TenantID, turn.ID, "turn interrupted by user"); cerr == nil {
+		for _, apr := range canceledApprovals {
+			a.emitApprovalEvent(ctx, apr, contracts.EventApprovalCanceled, map[string]any{
+				"approval_id": apr.ID, "turn_id": turn.ID, "tool_name": apr.ToolName, "reason": "turn interrupted by user",
+			})
+		}
 	}
 	data, _ := json.Marshal(map[string]any{"turn_id": turn.ID, "reason": "interrupted by user"})
 	ev, err := a.Store.AppendSessionEvent(ctx, contracts.Event{

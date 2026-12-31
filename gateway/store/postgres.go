@@ -58,7 +58,7 @@ func timeOrNil(t *time.Time) any {
 
 const (
 	sessionColumns = `id, tenant_id, agent_id, owner_id, status, kind, title, workspace_ref, workspace_id, created_at, updated_at`
-	turnColumns    = `id, tenant_id, session_id, actor_id, execution_actor_id, parent_turn_id, orchestration_id, status, client_msg_id, created_at, finished_at`
+	turnColumns    = `id, tenant_id, session_id, actor_id, execution_actor_id, parent_turn_id, orchestration_id, status, client_msg_id, reply_target_json, created_at, finished_at`
 	messageColumns = `id, tenant_id, session_id, turn_id, execution_actor_id, role, parts_json, created_at`
 )
 
@@ -104,15 +104,23 @@ func scanSession(row scanner) (contracts.Session, error) {
 	return s, nil
 }
 
+func replyTargetJSON(rt *contracts.ReplyTarget) ([]byte, error) {
+	if rt == nil {
+		return nil, nil
+	}
+	return json.Marshal(rt)
+}
+
 func scanTurn(row scanner) (contracts.Turn, error) {
 	var t contracts.Turn
 	var status string
 	var execActorID, parentTurnID, orchID, clientMsg pgtype.Text
+	var replyTargetRaw []byte
 	var finished pgtype.Timestamptz
 	if err := row.Scan(
 		&t.ID, &t.TenantID, &t.SessionID, &t.ActorID,
 		&execActorID, &parentTurnID, &orchID,
-		&status, &clientMsg, &t.CreatedAt, &finished,
+		&status, &clientMsg, &replyTargetRaw, &t.CreatedAt, &finished,
 	); err != nil {
 		return t, err
 	}
@@ -128,6 +136,13 @@ func scanTurn(row scanner) (contracts.Turn, error) {
 	}
 	if clientMsg.Valid {
 		t.ClientMsgID = clientMsg.String
+	}
+	if len(replyTargetRaw) > 0 && !bytes.Equal(bytes.TrimSpace(replyTargetRaw), []byte("null")) {
+		var rt contracts.ReplyTarget
+		if err := json.Unmarshal(replyTargetRaw, &rt); err != nil {
+			return t, err
+		}
+		t.ReplyTarget = &rt
 	}
 	if finished.Valid {
 		v := finished.Time
@@ -245,12 +260,16 @@ func (p *Postgres) CreateTurn(ctx context.Context, t contracts.Turn) error {
 	if t.CreatedAt.IsZero() {
 		t.CreatedAt = time.Now().UTC()
 	}
-	_, err := p.pool.Exec(ctx, `
-		INSERT INTO turns (id, tenant_id, session_id, actor_id, execution_actor_id, parent_turn_id, orchestration_id, status, client_msg_id, created_at, finished_at)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+	replyRaw, err := replyTargetJSON(t.ReplyTarget)
+	if err != nil {
+		return err
+	}
+	_, err = p.pool.Exec(ctx, `
+		INSERT INTO turns (id, tenant_id, session_id, actor_id, execution_actor_id, parent_turn_id, orchestration_id, status, client_msg_id, reply_target_json, created_at, finished_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
 		t.ID, t.TenantID, t.SessionID, t.ActorID,
 		textOrNil(t.ExecutionActorID), textOrNil(t.ParentTurnID), textOrNil(t.OrchestrationID),
-		string(t.Status), textOrNil(t.ClientMsgID), t.CreatedAt, timeOrNil(t.FinishedAt),
+		string(t.Status), textOrNil(t.ClientMsgID), replyRaw, t.CreatedAt, timeOrNil(t.FinishedAt),
 	)
 	return err
 }
@@ -301,8 +320,12 @@ func (p *Postgres) ListMessages(ctx context.Context, tenantID, sessionID string,
 	}
 	rows, err := p.pool.Query(ctx, `
 		SELECT `+messageColumns+`
-		FROM messages WHERE tenant_id=$1 AND session_id=$2
-		ORDER BY created_at ASC LIMIT $3`, tenantID, sessionID, limit)
+		FROM (
+			SELECT `+messageColumns+`
+			FROM messages WHERE tenant_id=$1 AND session_id=$2
+			ORDER BY created_at DESC, id DESC LIMIT $3
+		) sub
+		ORDER BY created_at ASC, id ASC`, tenantID, sessionID, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -792,13 +815,13 @@ func (p *Postgres) CommitTurn(ctx context.Context, c TurnCommit) error {
 		status = contracts.TurnDone
 	}
 	finished := c.FinishedAt
-	if finished == nil {
+	if finished == nil && status != contracts.TurnWaitingApproval {
 		now := time.Now().UTC()
 		finished = &now
 	}
 	tag, err := tx.Exec(ctx, `
 		UPDATE turns SET status=$3, finished_at=$4
-		WHERE tenant_id=$1 AND id=$2`, c.TenantID, c.TurnID, string(status), *finished)
+		WHERE tenant_id=$1 AND id=$2`, c.TenantID, c.TurnID, string(status), timeOrNil(finished))
 	if err != nil {
 		return err
 	}
@@ -827,6 +850,22 @@ func (p *Postgres) CommitTurn(ctx context.Context, c TurnCommit) error {
 			rec.ID, c.TenantID, c.SessionID, c.TurnID, textOrNil(agentID), textOrNil(model),
 			rec.InputTokens, rec.OutputTokens, rec.CacheReadTokens, rec.CacheWriteTokens,
 		); err != nil {
+			return err
+		}
+	}
+
+	nowOutbox := time.Now().UTC()
+	for _, d := range c.Outbox {
+		if d.TenantID == "" {
+			d.TenantID = c.TenantID
+		}
+		if d.SessionID == "" {
+			d.SessionID = c.SessionID
+		}
+		if d.TurnID == "" {
+			d.TurnID = c.TurnID
+		}
+		if _, err := insertOutboxTx(ctx, tx, d, nowOutbox); err != nil {
 			return err
 		}
 	}
@@ -1910,12 +1949,16 @@ func (p *Postgres) SubmitTurn(ctx context.Context, t contracts.Turn, msg contrac
 	}
 	ev.TenantID, ev.SessionID, ev.TurnID = t.TenantID, t.SessionID, t.ID
 
+	replyRaw, err := replyTargetJSON(t.ReplyTarget)
+	if err != nil {
+		return ev, err
+	}
 	if _, err := tx.Exec(ctx, `
-		INSERT INTO turns (id, tenant_id, session_id, actor_id, execution_actor_id, parent_turn_id, orchestration_id, status, client_msg_id, created_at, finished_at)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+		INSERT INTO turns (id, tenant_id, session_id, actor_id, execution_actor_id, parent_turn_id, orchestration_id, status, client_msg_id, reply_target_json, created_at, finished_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
 		t.ID, t.TenantID, t.SessionID, t.ActorID,
 		textOrNil(t.ExecutionActorID), textOrNil(t.ParentTurnID), textOrNil(t.OrchestrationID),
-		string(t.Status), textOrNil(t.ClientMsgID), t.CreatedAt, timeOrNil(t.FinishedAt),
+		string(t.Status), textOrNil(t.ClientMsgID), replyRaw, t.CreatedAt, timeOrNil(t.FinishedAt),
 	); err != nil {
 		if isUniqueViolation(err) {
 			return ev, ErrConflict
@@ -1996,7 +2039,7 @@ func (p *Postgres) ActiveTurn(ctx context.Context, tenantID, sessionID string) (
 	t, err := scanTurn(p.pool.QueryRow(ctx, `
 		SELECT `+turnColumns+`
 		FROM turns
-		WHERE tenant_id=$1 AND session_id=$2 AND status IN ('queued','running')
+		WHERE tenant_id=$1 AND session_id=$2 AND status IN ('queued','running','waiting_approval')
 		ORDER BY created_at DESC LIMIT 1`, tenantID, sessionID))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return t, ErrNotFound
@@ -2009,7 +2052,7 @@ func (p *Postgres) ActiveTurnForActor(ctx context.Context, tenantID, actorID str
 		SELECT `+turnColumns+`
 		FROM turns t
 		WHERE t.tenant_id=$1
-		  AND t.status IN ('queued','running')
+		  AND t.status IN ('queued','running','waiting_approval')
 		  AND (
 		      t.execution_actor_id=$2
 		      OR (
@@ -2034,7 +2077,7 @@ func (p *Postgres) ListActiveTurns(ctx context.Context, tenantID, sessionID stri
 	rows, err := p.pool.Query(ctx, `
 		SELECT `+turnColumns+`
 		FROM turns
-		WHERE tenant_id=$1 AND session_id=$2 AND status IN ('queued','running')
+		WHERE tenant_id=$1 AND session_id=$2 AND status IN ('queued','running','waiting_approval')
 		ORDER BY created_at ASC, id ASC`, tenantID, sessionID)
 	if err != nil {
 		return nil, err

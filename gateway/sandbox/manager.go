@@ -96,6 +96,15 @@ type Config struct {
 	// runtime (for manifest/blob sync).
 	WorkspaceURL string
 
+	// EffectsURL is the gateway base URL reachable from inside the sandbox
+	// runtime for /internal/effects and /internal/mcp side-effect calls.
+	// When empty, falls back to WorkspaceURL.
+	EffectsURL string
+
+	// OutboxNotify optionally wakes the local outbox dispatcher immediately
+	// after a turn commits an outbox delivery.
+	OutboxNotify func()
+
 	// HolderID identifies this gateway process in workspace leases.
 	HolderID string
 
@@ -780,12 +789,24 @@ func (m *Manager) runTurn(tenantID, sessionID, turnID string) {
 		failRun("run turn: " + err.Error())
 		return
 	}
-	if outcome.terminal != "done" {
+	if outcome.terminal != "done" && outcome.terminal != "waiting_approval" {
 		return
 	}
 	if m.turnCanceled(context.Background(), tenantID, turnID) {
 		log.Printf("[sandbox] turn %s canceled before commit", turnID)
 		return
+	}
+
+	commitStatus := contracts.TurnDone
+	var finishedAt *time.Time
+	now := time.Now().UTC()
+	var replyOutbox []contracts.OutboxDelivery
+	if outcome.terminal == "waiting_approval" {
+		commitStatus = contracts.TurnWaitingApproval
+		replyOutbox = buildApprovalReplyOutbox(turn, outcome.approvalID, outcome.approvalTool, outcome.approvalRule)
+	} else {
+		finishedAt = &now
+		replyOutbox = buildTurnReplyOutbox(turn, outcome.text, "")
 	}
 
 	actorID, fidelity := actor.ID, actor.Fidelity
@@ -797,14 +818,20 @@ func (m *Manager) runTurn(tenantID, sessionID, turnID string) {
 	}
 	newWS, newCP := expectedWS, expectedCP
 	if m.cfg.Workspaces == nil && m.cfg.Snapshots == nil {
-		now := time.Now().UTC()
-		_ = m.store.UpdateTurnStatus(ctx, tenantID, turnID, contracts.TurnDone, &now)
+		_ = m.store.UpdateTurnStatus(ctx, tenantID, turnID, commitStatus, finishedAt)
+		for _, d := range replyOutbox {
+			if _, oerr := m.store.EnqueueOutbox(ctx, d); oerr != nil {
+				log.Printf("[sandbox] turn %s enqueue outbox: %v", turnID, oerr)
+			} else {
+				m.notifyOutbox()
+			}
+		}
 		committed = true
 		committedWSVersion = expectedWS
 		committedCPVersion = expectedCP
 	} else if m.cfg.Workspaces == nil {
 		if err := m.snapshotAndCommit(ctx, sb, tenantID, sessionID, turnID,
-			outcome.assistantMessageID, actorID, fidelity, expectedWS, expectedCP); err != nil {
+			outcome.assistantMessageID, actorID, fidelity, expectedWS, expectedCP, commitStatus, finishedAt, replyOutbox); err != nil {
 			failRun("snapshot: " + err.Error())
 			return
 		}
@@ -816,7 +843,7 @@ func (m *Manager) runTurn(tenantID, sessionID, turnID string) {
 	} else {
 		if err := m.workspaceCommit(ctx, sb, sess, workspaceID, turnID, runtimeURL,
 			outcome.assistantMessageID, outcome.nativeID, harness, model, outcome.usage,
-			actorID, fidelity, expectedWS, expectedCP, lease.FencingToken); err != nil {
+			actorID, fidelity, expectedWS, expectedCP, lease.FencingToken, commitStatus, finishedAt, replyOutbox); err != nil {
 			failRun("snapshot: " + err.Error())
 			return
 		}
@@ -1072,6 +1099,16 @@ func (m *Manager) turnRequest(ctx context.Context, tenantID, sessionID, turnID s
 		history = append(history, msg)
 	}
 	if input.ID == "" {
+		if turnMsgs, terr := m.store.ListMessagesByTurn(ctx, tenantID, sessionID, turnID); terr == nil {
+			for _, msg := range turnMsgs {
+				if msg.Role == contracts.RoleUser {
+					input = msg
+					break
+				}
+			}
+		}
+	}
+	if input.ID == "" {
 		return contracts.TurnRequest{}, fmt.Errorf("user message for turn %s not found", turnID)
 	}
 	req := contracts.TurnRequest{
@@ -1140,6 +1177,37 @@ func (m *Manager) turnRequest(ctx context.Context, tenantID, sessionID, turnID s
 			return contracts.TurnRequest{}, fmt.Errorf("issue llm token: %w", err)
 		}
 		req.LLM = &contracts.LLMBinding{BaseURL: m.cfg.LLMBaseURL, Token: token}
+	}
+	effectsBase := strings.TrimRight(strings.TrimSpace(m.cfg.EffectsURL), "/")
+	if effectsBase == "" {
+		effectsBase = strings.TrimRight(strings.TrimSpace(m.cfg.WorkspaceURL), "/")
+	}
+	if effectsBase != "" && m.cfg.Issuer != nil {
+		etok, err := m.cfg.Issuer.Issue(llmproxy.Claims{
+			TenantID: tenantID, SessionID: sessionID, TurnID: turnID, Scope: llmproxy.ScopeEffects,
+		}, m.cfg.LLMTokenTTL)
+		if err != nil {
+			return contracts.TurnRequest{}, fmt.Errorf("issue effects token: %w", err)
+		}
+		req.Effects = &contracts.EffectsBinding{
+			BaseURL:      effectsBase + "/internal/effects",
+			MCPURL:       effectsBase + "/internal/mcp",
+			ApprovalsURL: effectsBase + "/internal/approvals",
+			Token:        etok,
+		}
+	}
+	if aprs, err := m.store.ListApprovalsByResumeTurn(ctx, tenantID, turnID); err == nil {
+		for _, apr := range aprs {
+			if apr.Status == contracts.ApprovalApproved && apr.Kind == contracts.ApprovalKindTool {
+				req.ApprovedCalls = append(req.ApprovedCalls, contracts.ApprovedCall{
+					ApprovalID: apr.ID,
+					ToolName:   apr.ToolName,
+					ToolInput:  apr.ToolInput,
+					InputHash:  contracts.HashToolInput(apr.ToolInput),
+					Rule:       apr.Rule,
+				})
+			}
+		}
 	}
 	return req, nil
 }
@@ -1471,7 +1539,7 @@ func (m *Manager) dehydrateWorkspaceCAS(ctx context.Context, sb sandboxHandle, s
 // workspaceCommit dehydrates the workspace to CAS, materializes the session
 // transcript inside the workspace projection, snapshots /agent-home, and
 // advances the workspace + session versions in one PG transaction.
-func (m *Manager) workspaceCommit(ctx context.Context, sb sandboxHandle, sess contracts.Session, workspaceID, turnID, runtimeURL, assistantMessageID, nativeID, harness, model string, usage contracts.Usage, actorID, fidelity string, expectedWS, expectedCP, fencingToken int64) error {
+func (m *Manager) workspaceCommit(ctx context.Context, sb sandboxHandle, sess contracts.Session, workspaceID, turnID, runtimeURL, assistantMessageID, nativeID, harness, model string, usage contracts.Usage, actorID, fidelity string, expectedWS, expectedCP, fencingToken int64, status contracts.TurnStatus, finishedAt *time.Time, outbox []contracts.OutboxDelivery) error {
 	dehy, err := m.dehydrateWorkspaceCAS(ctx, sb, sess, workspaceID, turnID, runtimeURL)
 	if err != nil {
 		return err
@@ -1584,14 +1652,16 @@ func (m *Manager) workspaceCommit(ctx context.Context, sb sandboxHandle, sess co
 		}
 	}
 
-	now := time.Now().UTC()
+	if status == "" {
+		status = contracts.TurnDone
+	}
 	err = m.store.CommitTurn(ctx, store.TurnCommit{
 		TenantID:                  sess.TenantID,
 		SessionID:                 sess.ID,
 		TurnID:                    turnID,
 		ExecutionActorID:          actorID,
-		Status:                    contracts.TurnDone,
-		FinishedAt:                &now,
+		Status:                    status,
+		FinishedAt:                finishedAt,
 		CheckpointSnapshot:        checkpoint,
 		HeadMessageID:             assistantMessageID,
 		ExpectedCheckpointVersion: expectedCP,
@@ -1611,10 +1681,14 @@ func (m *Manager) workspaceCommit(ctx context.Context, sb sandboxHandle, sess co
 			CacheReadTokens:  usage.CacheReadTokens,
 			CacheWriteTokens: usage.CacheWriteTokens,
 		},
+		Outbox: outbox,
 	})
 	if err != nil {
 		_ = m.cfg.Workspaces.DeleteManifest(context.Background(), manifestURI)
 		return err
+	}
+	if len(outbox) > 0 {
+		m.notifyOutbox()
 	}
 	return nil
 }
@@ -1742,7 +1816,7 @@ func nonEmpty(s, fallback string) string {
 
 // snapshotAndCommit is the legacy pre-workspace path (used only when
 // Config.Workspaces is nil).
-func (m *Manager) snapshotAndCommit(ctx context.Context, sb sandboxHandle, tenantID, sessionID, turnID, assistantMessageID, actorID, fidelity string, expectedWS, expectedCP int64) error {
+func (m *Manager) snapshotAndCommit(ctx context.Context, sb sandboxHandle, tenantID, sessionID, turnID, assistantMessageID, actorID, fidelity string, expectedWS, expectedCP int64, status contracts.TurnStatus, finishedAt *time.Time, outbox []contracts.OutboxDelivery) error {
 	if _, err := sb.Run(ctx, `tar -czf .ccs-ws.tgz --exclude=.ccs-ws.tgz --exclude=.ccs-home.tgz --exclude=.ccs-turn.json -C /workspace .
 tar -czf .ccs-home.tgz -C /agent-home .`, agentsandbox.WithTimeout(2*time.Minute)); err != nil {
 		return fmt.Errorf("tar snapshots: %w", err)
@@ -1774,14 +1848,16 @@ tar -czf .ccs-home.tgz -C /agent-home .`, agentsandbox.WithTimeout(2*time.Minute
 		return fmt.Errorf("store checkpoint snapshot: %w", err)
 	}
 
-	now := time.Now().UTC()
+	if status == "" {
+		status = contracts.TurnDone
+	}
 	return m.store.CommitTurn(ctx, store.TurnCommit{
 		TenantID:         tenantID,
 		SessionID:        sessionID,
 		TurnID:           turnID,
 		ExecutionActorID: actorID,
-		Status:           contracts.TurnDone,
-		FinishedAt:       &now,
+		Status:           status,
+		FinishedAt:       finishedAt,
 		WorkspaceSnapshot: &store.Snapshot{
 			TenantID: tenantID, SessionID: sessionID, ActorID: actorID, Kind: "workspace", Fidelity: fidelity, S3URI: wsURI,
 		},
@@ -1792,16 +1868,21 @@ tar -czf .ccs-home.tgz -C /agent-home .`, agentsandbox.WithTimeout(2*time.Minute
 		HeadMessageID:             assistantMessageID,
 		ExpectedWorkspaceVersion:  expectedWS,
 		ExpectedCheckpointVersion: expectedCP,
+		Outbox:                    outbox,
 	})
 }
 
 type eventData struct {
-	Text     string          `json:"text"`
-	Result   string          `json:"result"`
-	Message  string          `json:"message"`
-	NativeID string          `json:"native_id"`
-	Usage    contracts.Usage `json:"usage"`
-	ExitCode int             `json:"exit_code"`
+	Text       string          `json:"text"`
+	Result     string          `json:"result"`
+	Message    string          `json:"message"`
+	NativeID   string          `json:"native_id"`
+	Usage      contracts.Usage `json:"usage"`
+	ExitCode   int             `json:"exit_code"`
+	ApprovalID string          `json:"approval_id"`
+	ToolName   string          `json:"tool_name"`
+	Rule       string          `json:"rule"`
+	Kind       string          `json:"kind"`
 }
 
 type turnOutcome struct {
@@ -1811,14 +1892,20 @@ type turnOutcome struct {
 	assistantMessageID string
 	nativeID           string
 	usage              contracts.Usage
+	approvalID         string
+	approvalTool       string
+	approvalRule       string
 }
 
 type turnAccumulator struct {
-	text     strings.Builder
-	errMsg   string
-	terminal string
-	nativeID string
-	usage    contracts.Usage
+	text         strings.Builder
+	errMsg       string
+	terminal     string
+	nativeID     string
+	usage        contracts.Usage
+	approvalID   string
+	approvalTool string
+	approvalRule string
 }
 
 func (acc *turnAccumulator) handle(ev *contracts.Event) {
@@ -1838,6 +1925,15 @@ func (acc *turnAccumulator) handle(ev *contracts.Event) {
 		if acc.text.Len() == 0 && d.Result != "" {
 			acc.text.WriteString(d.Result)
 		}
+	case contracts.EventTurnWaitingApproval:
+		acc.terminal = "waiting_approval"
+		acc.approvalID = d.ApprovalID
+		acc.approvalTool = d.ToolName
+		acc.approvalRule = d.Rule
+		if d.NativeID != "" {
+			acc.nativeID = d.NativeID
+		}
+		acc.usage = d.Usage
 	case contracts.EventTurnFailed:
 		acc.terminal = "failed"
 		acc.errMsg = d.Message
@@ -1920,11 +2016,14 @@ func (m *Manager) consume(ctx context.Context, tenantID, sessionID, turnID, stdo
 func (m *Manager) finalizeOutcome(ctx context.Context, tenantID, sessionID, turnID string, acc *turnAccumulator, execActorID string) turnOutcome {
 	now := time.Now().UTC()
 	out := turnOutcome{
-		terminal: acc.terminal,
-		text:     acc.text.String(),
-		errMsg:   acc.errMsg,
-		nativeID: acc.nativeID,
-		usage:    acc.usage,
+		terminal:     acc.terminal,
+		text:         acc.text.String(),
+		errMsg:       acc.errMsg,
+		nativeID:     acc.nativeID,
+		usage:        acc.usage,
+		approvalID:   acc.approvalID,
+		approvalTool: acc.approvalTool,
+		approvalRule: acc.approvalRule,
 	}
 	switch acc.terminal {
 	case "done":
@@ -1942,15 +2041,33 @@ func (m *Manager) finalizeOutcome(ctx context.Context, tenantID, sessionID, turn
 				log.Printf("[sandbox] turn %s append assistant message: %v", turnID, err)
 			}
 		}
+	case "waiting_approval":
+		metrics.CounterAdd("ccs_turns_waiting_approval_total", "Turns suspended waiting for human approval", 1)
+		if acc.text.Len() > 0 {
+			out.assistantMessageID = "msg_" + store.NewID()[:16]
+			if err := m.store.AppendMessage(ctx, contracts.Message{
+				ID:               out.assistantMessageID,
+				TenantID:         tenantID,
+				SessionID:        sessionID,
+				TurnID:           turnID,
+				ExecutionActorID: execActorID,
+				Role:             contracts.RoleAssistant,
+				Parts:            []contracts.Part{{Type: contracts.PartText, Text: acc.text.String()}},
+			}); err != nil {
+				log.Printf("[sandbox] turn %s append partial assistant message: %v", turnID, err)
+			}
+		}
 	case "canceled":
 		metrics.CounterAdd("ccs_turns_canceled_total", "Turns canceled by user", 1)
 		_ = m.store.UpdateTurnStatus(ctx, tenantID, turnID, contracts.TurnCanceled, &now)
+		m.enqueueReplyForTurnID(ctx, tenantID, turnID, "", "已取消")
 	case "failed":
 		metrics.CounterAdd("ccs_turns_failed_total", "Turns failed", 1)
 		if out.errMsg == "" {
 			out.errMsg = "turn failed"
 		}
 		_ = m.store.UpdateTurnStatus(ctx, tenantID, turnID, contracts.TurnFailed, &now)
+		m.enqueueReplyForTurnID(ctx, tenantID, turnID, "", "处理失败："+out.errMsg)
 	default:
 		out.errMsg = "runtime ended without a terminal event"
 		m.fail(tenantID, sessionID, turnID, out.errMsg)
@@ -1959,13 +2076,97 @@ func (m *Manager) finalizeOutcome(ctx context.Context, tenantID, sessionID, turn
 	return out
 }
 
+func buildApprovalReplyOutbox(turn contracts.Turn, approvalID, toolName, rule string) []contracts.OutboxDelivery {
+	if turn.ReplyTarget == nil || strings.TrimSpace(turn.ReplyTarget.Channel) == "" {
+		return nil
+	}
+	rt := turn.ReplyTarget
+	op := strings.TrimSpace(rt.Operation)
+	if op == "" {
+		op = rt.Channel + ".reply"
+	}
+	body := fmt.Sprintf("需要人工审批（approval_id: %s）：工具 %s 命中审批规则 %q。当前任务已安全挂起并释放沙箱资源，请批准或拒绝后自动继续。",
+		approvalID, toolName, rule)
+	payload, _ := json.Marshal(map[string]string{
+		"chat_id":    rt.ChatID,
+		"message_id": rt.MessageID,
+		"thread_id":  rt.ThreadID,
+		"text":       body,
+	})
+	return []contracts.OutboxDelivery{{
+		TenantID:       turn.TenantID,
+		SessionID:      turn.SessionID,
+		TurnID:         turn.ID,
+		Channel:        rt.Channel,
+		IdempotencyKey: "turn:" + turn.ID + ":approval:" + approvalID,
+		Operation:      op,
+		Payload:        payload,
+		Status:         contracts.OutboxPending,
+	}}
+}
+
+func buildTurnReplyOutbox(turn contracts.Turn, text, fallbackText string) []contracts.OutboxDelivery {
+	if turn.ReplyTarget == nil || strings.TrimSpace(turn.ReplyTarget.Channel) == "" {
+		return nil
+	}
+	rt := turn.ReplyTarget
+	body := strings.TrimSpace(text)
+	if body == "" {
+		body = strings.TrimSpace(fallbackText)
+	}
+	if body == "" {
+		body = "（Agent 没有返回文本）"
+	}
+	op := strings.TrimSpace(rt.Operation)
+	if op == "" {
+		op = rt.Channel + ".reply"
+	}
+	payload, _ := json.Marshal(map[string]string{
+		"chat_id":    rt.ChatID,
+		"message_id": rt.MessageID,
+		"thread_id":  rt.ThreadID,
+		"text":       body,
+	})
+	return []contracts.OutboxDelivery{{
+		TenantID:       turn.TenantID,
+		SessionID:      turn.SessionID,
+		TurnID:         turn.ID,
+		Channel:        rt.Channel,
+		IdempotencyKey: "turn:" + turn.ID + ":reply",
+		Operation:      op,
+		Payload:        payload,
+		Status:         contracts.OutboxPending,
+	}}
+}
+
+func (m *Manager) notifyOutbox() {
+	if m.cfg.OutboxNotify != nil {
+		m.cfg.OutboxNotify()
+	}
+}
+
+func (m *Manager) enqueueReplyForTurnID(ctx context.Context, tenantID, turnID, text, fallbackText string) {
+	t, err := m.store.GetTurn(ctx, tenantID, turnID)
+	if err != nil || t.ReplyTarget == nil {
+		return
+	}
+	for _, d := range buildTurnReplyOutbox(t, text, fallbackText) {
+		if _, oerr := m.store.EnqueueOutbox(ctx, d); oerr != nil {
+			log.Printf("[sandbox] turn %s enqueue outbox: %v", turnID, oerr)
+		} else {
+			m.notifyOutbox()
+		}
+	}
+}
+
 // fail records a control-plane failure using a fresh context, because the
 // turn context may already be canceled.
 func (m *Manager) fail(tenantID, sessionID, turnID, msg string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if t, err := m.store.GetTurn(ctx, tenantID, turnID); err == nil &&
-		(t.Status == contracts.TurnCanceled || t.Status == contracts.TurnDone || t.Status == contracts.TurnFailed) {
+	turn, getErr := m.store.GetTurn(ctx, tenantID, turnID)
+	if getErr == nil &&
+		(turn.Status == contracts.TurnCanceled || turn.Status == contracts.TurnDone || turn.Status == contracts.TurnFailed) {
 		return
 	}
 
@@ -1983,6 +2184,15 @@ func (m *Manager) fail(tenantID, sessionID, turnID, msg string) {
 	now := time.Now().UTC()
 	if err := m.store.UpdateTurnStatus(ctx, tenantID, turnID, contracts.TurnFailed, &now); err != nil {
 		log.Printf("[sandbox] turn %s mark failed: %v", turnID, err)
+	}
+	if getErr == nil && turn.ReplyTarget != nil {
+		for _, d := range buildTurnReplyOutbox(turn, "", "处理失败："+msg) {
+			if _, oerr := m.store.EnqueueOutbox(ctx, d); oerr != nil {
+				log.Printf("[sandbox] turn %s enqueue failure outbox: %v", turnID, oerr)
+			} else {
+				m.notifyOutbox()
+			}
+		}
 	}
 	log.Printf("[sandbox] turn %s failed: %s", turnID, msg)
 }

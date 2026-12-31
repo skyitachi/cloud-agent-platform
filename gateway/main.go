@@ -37,6 +37,7 @@ import (
 	"gateway/llmproxy"
 	"gateway/maintenance"
 	"gateway/metrics"
+	"gateway/outbox"
 	"gateway/planner"
 	rt "gateway/runtime"
 	sandboxmanager "gateway/sandbox"
@@ -120,6 +121,7 @@ func main() {
 	snapshotStaleTTL := flag.Duration("snapshot-stale-ttl", time.Hour, "grace period before GC sweeps old/incompatible snapshots")
 	snapshotGCInterval := flag.Duration("snapshot-gc-interval", 5*time.Minute, "leader GC interval for actor/golden snapshots")
 	snapshotMaxTotalBytes := flag.Int64("snapshot-max-total-bytes", 10<<30, "soft watermark on total ready actor snapshot bytes")
+	webhookAllowHosts := flag.String("webhook-allow-hosts", os.Getenv("CCS_WEBHOOK_ALLOW_HOSTS"), "comma-separated allowlist of hostnames for the outbox webhook_post executor (empty allows any public host)")
 	flag.Parse()
 
 	pools, err := rt.ParseWorkerPools(*workerPools, rt.Options{
@@ -395,6 +397,35 @@ func main() {
 		SnapshotStaleTTL:      *snapshotStaleTTL,
 		SnapshotMaxTotalBytes: *snapshotMaxTotalBytes,
 	})
+	outboxEngine := outbox.NewEngine(sessionStore)
+	var allowHosts []string
+	for _, h := range strings.Split(*webhookAllowHosts, ",") {
+		if h = strings.TrimSpace(h); h != "" {
+			allowHosts = append(allowHosts, h)
+		}
+	}
+	outboxEngine.RegisterExecutor(outbox.NewWebhookExecutor(outbox.WebhookConfig{
+		AllowHosts: allowHosts,
+	}))
+	outboxEngine.RegisterTool(outbox.ToolSpec{
+		Name:          "webhook_post",
+		Description:   "Send an idempotent JSON HTTP POST/PUT/PATCH webhook through the control-plane outbox (with SSRF protection and Idempotency-Key header).",
+		Channel:       "webhook",
+		Operation:     "webhook.post",
+		UnknownPolicy: contracts.UnknownRetrySameKey,
+		InputSchema: json.RawMessage(`{
+			"type": "object",
+			"properties": {
+				"url": {"type": "string", "description": "Target public HTTP(S) webhook URL"},
+				"method": {"type": "string", "enum": ["POST", "PUT", "PATCH"]},
+				"headers": {"type": "object", "additionalProperties": {"type": "string"}},
+				"body": {"type": "object"},
+				"idempotency_key": {"type": "string", "description": "Optional stable deduplication key"}
+			},
+			"required": ["url"]
+		}`),
+	})
+
 	manager := sandboxmanager.New(client, sessionStore, sessionBroker, sandboxmanager.Config{
 		Pool:                  cfg.pool,
 		Namespace:             cfg.namespace,
@@ -408,6 +439,8 @@ func main() {
 		Snapshots:             snapshotStore,
 		Workspaces:            workspaceStore,
 		WorkspaceURL:          *workspaceURL,
+		EffectsURL:            *workspaceURL,
+		OutboxNotify:          outboxEngine.Notify,
 		HolderID:              holderID,
 		Staging:               uploadStaging,
 		MaxConcurrent:         cfg.maxConcurrent,
@@ -431,12 +464,16 @@ func main() {
 		TurnTimeout:       cfg.jobTimeout,
 	}, directoryStore, sessionStore, sessionBroker, manager)
 	if feishuBot.Enabled() {
+		feishuBot.RegisterOutbox(outboxEngine)
 		runAsLeader(ctx, sessionStore, "ccs-feishu-bot", func(lctx context.Context) {
 			if err := feishuBot.Start(lctx); err != nil {
 				log.Printf("feishu: %v", err)
 			}
 		})
 	}
+	runAsLeader(ctx, sessionStore, "ccs-outbox-dispatcher", func(lctx context.Context) {
+		outboxEngine.RunDispatcher(lctx, time.Second)
+	})
 
 	var ready atomic.Bool
 	mux := http.NewServeMux()
@@ -493,12 +530,14 @@ func main() {
 		sapi.Harness = cfg.harness
 		sapi.AutoPlanner = autoPlanner
 		sapi.AutoPlannerTimeout = *autoOrchestrateTimeout
+		sapi.OutboxEngine = outboxEngine
+		sapi.OutboxNotify = outboxEngine.Notify
 		sessionHandler = auth.Middleware(authenticator)(sapi.TenantMiddleware(sapi.Handler()))
 		// The legacy /v1/jobs routes above are more specific and still win.
 		mux.Handle("/v1/", sessionHandler)
 	}
 
-	// Internal workspace CAS sync endpoints (per-turn bearer token auth).
+	// Internal workspace CAS sync endpoints + control-plane outbox/MCP side-effect gateway.
 	internalWS := &workspace.InternalHandler{
 		Store:          workspaceStore,
 		State:          sessionStore,
@@ -507,6 +546,14 @@ func main() {
 		DisablePresign: !*workspacePresign,
 		PresignTTL:     *workspacePresignTTL,
 	}
+	outboxInternal := (&outbox.InternalHandler{
+		Engine: outboxEngine,
+		Store:  sessionStore,
+		Issuer: llmIssuer,
+	}).Handler()
+	mux.Handle("POST /internal/effects", outboxInternal)
+	mux.Handle("POST /internal/mcp", outboxInternal)
+	mux.Handle("POST /internal/approvals", outboxInternal)
 	mux.Handle("/internal/", internalWS.Handler())
 
 	// Web chat UI, same origin. The browser calls /api/* and this process

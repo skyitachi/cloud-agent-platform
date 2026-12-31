@@ -100,6 +100,8 @@ cp "$ROOT/gateway/store/migrations/0010_queue_indexes.sql" "$DIST/manifests/0010
 cp "$ROOT/gateway/store/migrations/0011_actors.sql" "$DIST/manifests/0011_actors.sql"
 cp "$ROOT/gateway/store/migrations/0012_substrate_runtime.sql" "$DIST/manifests/0012_substrate_runtime.sql"
 cp "$ROOT/gateway/store/migrations/0013_multi_actor.sql" "$DIST/manifests/0013_multi_actor.sql"
+cp "$ROOT/gateway/store/migrations/0014_outbox.sql" "$DIST/manifests/0014_outbox.sql"
+cp "$ROOT/gateway/store/migrations/0015_approvals.sql" "$DIST/manifests/0015_approvals.sql"
 cp "$HERE/manifests/0002_seed.sql" "$DIST/manifests/0002_seed.sql"
 cp "$HERE/manifests/gateway-nodeport.yaml" "$DIST/manifests/gateway-nodeport.yaml"
 

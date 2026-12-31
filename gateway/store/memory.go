@@ -35,6 +35,10 @@ type Memory struct {
 	goldenSnapshots map[string]GoldenSnapshot
 	orchestrations  map[string]contracts.ActorOrchestration
 	orchTasks       map[string]contracts.OrchestrationTask
+	outbox          map[string]contracts.OutboxDelivery
+	outboxByKey     map[string]string
+	approvals       map[string]contracts.Approval
+	approvalsByCall map[string]string
 }
 
 func NewMemory() *Memory {
@@ -58,6 +62,10 @@ func NewMemory() *Memory {
 		goldenSnapshots: map[string]GoldenSnapshot{},
 		orchestrations:  map[string]contracts.ActorOrchestration{},
 		orchTasks:       map[string]contracts.OrchestrationTask{},
+		outbox:          map[string]contracts.OutboxDelivery{},
+		outboxByKey:     map[string]string{},
+		approvals:       map[string]contracts.Approval{},
+		approvalsByCall: map[string]string{},
 	}
 }
 
@@ -575,7 +583,7 @@ func (m *Memory) CommitTurn(_ context.Context, c TurnCommit) error {
 		status = contracts.TurnDone
 	}
 	finished := c.FinishedAt
-	if finished == nil {
+	if finished == nil && status != contracts.TurnWaitingApproval {
 		finished = &now
 	}
 	t.Status = status
@@ -600,6 +608,18 @@ func (m *Memory) CommitTurn(_ context.Context, c TurnCommit) error {
 			rec.CreatedAt = now
 		}
 		m.usage = append(m.usage, rec)
+	}
+	for _, d := range c.Outbox {
+		if d.TenantID == "" {
+			d.TenantID = c.TenantID
+		}
+		if d.SessionID == "" {
+			d.SessionID = c.SessionID
+		}
+		if d.TurnID == "" {
+			d.TurnID = c.TurnID
+		}
+		m.enqueueOutboxLocked(d, now)
 	}
 	if s, ok := m.sessions[k]; ok {
 		s.UpdatedAt = now
@@ -746,7 +766,7 @@ func (m *Memory) ActiveTurn(_ context.Context, tenantID, sessionID string) (cont
 		if t.TenantID != tenantID || t.SessionID != sessionID {
 			continue
 		}
-		if t.Status != contracts.TurnQueued && t.Status != contracts.TurnRunning {
+		if t.Status != contracts.TurnQueued && t.Status != contracts.TurnRunning && t.Status != contracts.TurnWaitingApproval {
 			continue
 		}
 		if latest == nil || t.CreatedAt.After(latest.CreatedAt) {
@@ -769,7 +789,7 @@ func (m *Memory) ActiveTurnForActor(_ context.Context, tenantID, actorID string)
 		if t.TenantID != tenantID {
 			continue
 		}
-		if t.Status != contracts.TurnQueued && t.Status != contracts.TurnRunning {
+		if t.Status != contracts.TurnQueued && t.Status != contracts.TurnRunning && t.Status != contracts.TurnWaitingApproval {
 			continue
 		}
 		matched := t.ExecutionActorID == actorID
@@ -800,7 +820,7 @@ func (m *Memory) ListActiveTurns(_ context.Context, tenantID, sessionID string) 
 		if t.TenantID != tenantID || t.SessionID != sessionID {
 			continue
 		}
-		if t.Status != contracts.TurnQueued && t.Status != contracts.TurnRunning {
+		if t.Status != contracts.TurnQueued && t.Status != contracts.TurnRunning && t.Status != contracts.TurnWaitingApproval {
 			continue
 		}
 		out = append(out, t)
