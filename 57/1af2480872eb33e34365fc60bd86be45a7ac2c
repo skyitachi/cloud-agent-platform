@@ -1,0 +1,26 @@
+gateway/main.go
+  h_5a1c62fd74efa2 98-99,502-509
+gateway/workspace/http.go
+  h_5a1c62fd74efa2 11,32-36,42-46,86-87,94-108,380-527
+gateway/workspace/presign_test.go
+  h_5a1c62fd74efa2 1-168
+gateway/workspace/s3.go
+  h_5a1c62fd74efa2 191-222
+gateway/workspace/store.go
+  h_5a1c62fd74efa2 58-65
+k8s/claude-sandbox-template.yaml
+  h_5a1c62fd74efa2 70-77
+server.mjs
+  h_5a1c62fd74efa2 371-448,474,479,484-487,498-499,508,595-598,608,611-618,620,639,644-645,648,698,700,745-747,756-796
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "571af2480872eb33e34365fc60bd86be45a7ac2c",
+  "prompts": {},
+  "humans": {
+    "h_5a1c62fd74efa2": {
+      "author": "skyitachi <skbysp@gmail.com>"
+    }
+  }
+}
